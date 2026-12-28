@@ -30,6 +30,9 @@ class ControlBarTests(TestCase):
         self.enterContext(patch("screenagent.ui.read_key", return_value=""))
         self.enterContext(patch("screenagent.ui.Accounts.profiles", return_value=[]))
         self.bar = ControlBar(self.app)
+        self.bar.settings.setValue("voice/provider", "demo")
+        self.bar.dictation_mode.click()
+        self.bar.intent.setCurrentIndex(self.bar.intent.findData("guide"))
         self.addCleanup(self.bar.close)
         self.bar.show()
         self.app.processEvents()
@@ -447,3 +450,83 @@ class ControlBarTests(TestCase):
         self.assertFalse(guide._watch_execution)
         self.bar.reject.click()
         driver.perform.assert_not_called()
+
+    def test_speech_from_new_home_runs_without_keys_text_or_cloud(self):
+        import struct
+        from unittest.mock import Mock
+        from screenagent.actions import Kind, Step
+        from screenagent.providers import Transcript
+        from screenagent.ui import ControlBar
+        from screenagent.session import Mode
+
+        self.bar.settings.clear()
+        home = ControlBar(self.app)
+        self.addCleanup(home.close)
+        home.show()
+        self.assertEqual(home.session.mode, Mode.AGENT)
+        self.assertEqual(home.intent.currentData(), "execute")
+        self.assertTrue(home.talk.isVisible())
+        self.assertEqual(home.command.text(), "")
+        mic = Mock(active=False)
+        mic.start.side_effect = lambda **kw: setattr(mic, "active", True)
+        mic.cancel.side_effect = lambda: setattr(mic, "active", False)
+        home.mic = mic
+        invoke = Mock(return_value="새 메모장 확인")
+        home.runner.desktop.perform = invoke
+        self.enterContext(patch("screenagent.runner.input_stamp", return_value=12))
+        self.enterContext(patch.object(home.guide.voice, "speak", return_value=True))
+        frame = Mock(geometry=self.app.primaryScreen().geometry().getRect())
+        self.enterContext(patch("screenagent.live_guide.capture", return_value=frame))
+        self.enterContext(patch("screenagent.runner.capture", return_value=frame))
+        network = self.enterContext(patch("screenagent.transport.build_opener"))
+        recognition = self.enterContext(patch("screenagent.local_voice.LocalVoice.transcribe", side_effect=[
+            Transcript("메모장 열어 줘", "메모장 열어 줘."), Transcript("하지 마", "하지 마.")]))
+        home.talk.click()
+        self.assertTrue(home._listening)
+        mic.start.assert_called_once_with(streaming=True)
+        sound = struct.pack("<h", 1800) * 320 * 20 + bytes(640 * 34)
+        home._voice_samples(sound, 16000, 1)
+        self._wait_for(lambda: bool(invoke.called and not home.runner.busy))
+        self.assertEqual(invoke.call_args.args[0], Step(Kind.NOTE))
+        self.assertEqual(home.command.text(), "메모장 열어 줘.")
+        self.assertIn("새 메모장 확인", home.feedback.text())
+        self.assertTrue(home._listening)
+        home._voice_samples(sound, 16000, 1)
+        self._wait_for(lambda: not home.guide.active)
+        self.assertFalse(home.mic.active)
+        self.assertEqual(recognition.call_count, 2)
+        network.assert_not_called()
+
+    def test_screen_action_replans_after_observation(self):
+        from screenagent.actions import Kind, Step
+
+        planner, driver = self._execution_mode([Step(Kind.TAB, "문서")])
+        self._wait_for(lambda: driver.perform.called)
+        planner.return_value = [Step(Kind.DONE, "문서 탭을 열었습니다.")]
+        self._wait_for(lambda: not self.bar.runner.busy)
+        self.assertEqual(planner.call_count, 2)
+        self.assertIn("탭 선택 확인", planner.call_args.args[2])
+        self.assertEqual(self.bar.feedback.text(), "문서 탭을 열었습니다.")
+        driver.perform.assert_called_once()
+
+    def test_voice_cannot_approve_generic_button(self):
+        from unittest.mock import Mock
+        from screenagent.actions import Kind, Review, Step
+
+        _, driver = self._execution_mode([Step(Kind.PRESS, "찾기")])
+        driver.prepare_button = Mock(return_value=Review("버튼 누르기", "문서", "찾기", binding="fixture"))
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        self.assertIn("문서", self.bar.details.toPlainText())
+        self.bar.reject.click()
+        driver.perform.assert_not_called()
+
+    def test_local_speech_does_not_enable_remote_transfers(self):
+        from screenagent.preferences import PreferencesDialog
+        dialog = PreferencesDialog(self.bar, self.bar.settings, {}, set())
+        self.addCleanup(dialog.close)
+        dialog.provider.setCurrentIndex(dialog.provider.findData("ko-KR"))
+        self.assertFalse(dialog.send_audio.isEnabled())
+        dialog.save.click()
+        self.assertFalse(self.bar.settings.value("voice/send", type=bool))
+        self.assertFalse(self.bar.settings.value("screen/send", type=bool))
+        self.assertEqual(self.bar._speech_model().provider, "ko-KR")

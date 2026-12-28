@@ -6,12 +6,13 @@ import sys
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QFileDialog, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .jobs import Jobs
 from .login import SERVICES
+from .local_voice import LOCAL, LocalVoice
 from .account_page import LoginPage
 from .cloud_models import LoginChoice
 from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice, check_image, check_key, check_model, list_models
@@ -142,11 +143,13 @@ class PreferencesDialog(QDialog):
         self.tabs.addTab(service_tab, "API 연결")
 
         self.provider = QComboBox()
+        for name, label in LOCAL.items():
+            self.provider.addItem(label, name)
         self.provider.addItem("오프라인 예시", "demo")
         self.provider.addItem("Gemini", "gemini")
         self.provider.addItem("OpenAI", "openai")
         self.provider.addItem("Gemini · Google Cloud", "vertex")
-        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", "demo"))))
+        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", "ko-KR"))))
         self.send_audio = self._option("voice/send", "받아쓰기와 음성 명령 전송", False)
         self.auto_insert = self._option("voice/auto_insert", "입력란이 그대로면 자동 삽입", True)
         self.hold = self._option("voice/hold", "키를 누르는 동안 녹음", False)
@@ -158,11 +161,33 @@ class PreferencesDialog(QDialog):
         voice_tab = QWidget()
         voice_form = QFormLayout(voice_tab)
         voice_form.addRow("음성 인식", self.provider)
+        self.whisper_files = QWidget()
+        files = QVBoxLayout(self.whisper_files)
+        files.setContentsMargins(0, 0, 0, 0)
+        self.file_paths = {}
+        for key, mask in (("binary", "whisper-cli.exe"), ("model", "*.bin")):
+            self.file_paths[key] = settings.value("voice/" + key, "")
+            button = QPushButton(mask + (" · 선택됨" if self.file_paths[key] else " 선택"))
+            button.clicked.connect(lambda _, k=key, m=mask, b=button: self._choose(k, m, b))
+            files.addWidget(button)
+        voice_form.addRow("", self.whisper_files)
         for option in (self.send_audio, self.auto_insert, self.hold, self.auto_listen):
             voice_form.addRow("", option)
         voice_form.addRow("호출어", self.wake)
         voice_form.addRow("", self.speak_guide)
-        note = QLabel("계속 듣기는 발화마다 음성을 전송하고 인식된 문장에서 호출어를 확인합니다.")
+        note = QLabel()
+        def update_audio():
+            provider = self.provider.currentData()
+            local = provider in LOCAL
+            self.whisper_files.setVisible(provider == "whisper")
+            self.send_audio.setEnabled(not local and provider != "demo")
+            if not self.send_audio.isEnabled():
+                self.send_audio.setChecked(False)
+            note.setText("로컬 인식은 음성 파일을 보내지 않습니다. 화면 AI를 켜면 명령문은 전송될 수 있습니다."
+                         if local else "클라우드 인식은 발화마다 음성을 전송한 후 호출어를 확인합니다.")
+
+        self.provider.currentIndexChanged.connect(update_audio)
+        update_audio()
         note.setWordWrap(True)
         voice_form.addRow(note)
         self.tabs.addTab(voice_tab, "음성과 받아쓰기")
@@ -228,6 +253,13 @@ class PreferencesDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.finished.connect(lambda _: self.jobs.close())
+
+    def _choose(self, key, mask, button):
+        path, _ = QFileDialog.getOpenFileName(self, "이미 설치한 whisper.cpp 파일 선택", "", f"파일 ({mask})")
+        if path:
+            self.file_paths[key] = path
+            button.setText(mask + " · 선택됨")
+            button.setToolTip(path)
 
     def _erase_changed(self, provider, checked):
         if checked and provider == self.screen_provider.currentData():
@@ -315,6 +347,8 @@ class PreferencesDialog(QDialog):
                     choice = page.choice()
                     if name != "gemini" and choice not in self.verified:
                         raise ProviderError("선택한 화면 모델과 예비 모델에 시험 이미지를 먼저 보내세요.")
+            if speech in LOCAL:
+                LocalVoice(speech, self.file_paths["binary"], self.file_paths["model"])
             if self.send_audio.isChecked():
                 if speech == "demo":
                     raise ProviderError("음성 전송을 사용하려면 음성 인식 서비스를 선택하세요.")
@@ -342,6 +376,8 @@ class PreferencesDialog(QDialog):
             self.settings.setValue(f"{name}/model", page.model.currentText().strip())
             page.new_key.clear()
         self.settings.setValue("openai/audio", self.accounts["openai"].audio.text().strip())
+        for key, path in self.file_paths.items():
+            self.settings.setValue("voice/" + key, path)
         self.settings.setValue("voice/provider", speech)
         self.settings.setValue("screen/provider", screen)
         self.settings.setValue("screen/display", self.display.currentData())

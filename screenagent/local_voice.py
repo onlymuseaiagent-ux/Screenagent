@@ -1,0 +1,117 @@
+"""Local WAV recognizers. Both receive audio only on stdin."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from time import monotonic
+
+from .providers import Transcript
+from .transport import ProviderError
+
+LOCAL = {"ko-KR": "Windows 한국어", "en-US": "Windows 영어", "whisper": "whisper.cpp 한영 자동"}
+
+_SPEECH = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$info = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() |
+    Where-Object { $_.Culture.Name -eq '__CULTURE__' } | Select-Object -First 1
+if ($null -eq $info) { exit 12 }
+$engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new($info)
+$audio = [IO.MemoryStream]::new()
+try {
+    [Console]::OpenStandardInput().CopyTo($audio)
+    $audio.Position = 0
+    $engine.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+    $engine.SetInputToWaveStream($audio)
+    while ($null -ne ($result = $engine.Recognize())) {
+        if ($result.Confidence -lt 0.35) { exit 13 }
+        [Console]::WriteLine($result.Text)
+    }
+} finally {
+    $engine.Dispose()
+    $audio.Dispose()
+}
+"""
+
+
+@dataclass(frozen=True)
+class LocalVoice:
+    provider: str
+    executable: str = ""
+    model: str = ""
+
+    def __post_init__(self):
+        if self.provider not in LOCAL:
+            raise ProviderError("로컬 음성 인식 언어를 선택하세요.")
+        if self.provider == "whisper":
+            binary, model = Path(self.executable), Path(self.model)
+            if (binary.name.lower() != "whisper-cli.exe" or not binary.is_absolute() or not binary.is_file()
+                    or not model.is_absolute() or model.suffix != ".bin" or not model.is_file()):
+                raise ProviderError("설정에서 whisper-cli.exe와 다국어 모델 .bin을 선택하세요.")
+
+    def transcribe(self, clip, cancel):
+        if sys.platform != "win32" or clip.media_type != "audio/wav":
+            raise ProviderError("이 음성 인식기는 Windows에서 WAV 음성을 사용합니다.")
+        if self.provider == "whisper":
+            args = [self.executable, "-m", self.model, "-l", "auto", "-nt", "-np", "-f", "-"]
+            audio = _mono16(clip.data)
+        else:
+            shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            args = [str(shell), "-NoProfile", "-NonInteractive", "-Command",
+                    _SPEECH.replace("__CULTURE__", self.provider)]
+            audio = clip.data
+        if cancel.is_set():
+            raise ProviderError("음성 인식이 취소되었습니다.")
+        with subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            deadline = monotonic() + 75
+            try:
+                while not cancel.is_set() and monotonic() < deadline:
+                    try:
+                        result, _ = proc.communicate(input=audio, timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        audio = None
+                else:
+                    raise ProviderError("음성 인식이 중단되었거나 대기 시간을 초과했습니다.")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        if proc.returncode == 12 and self.provider != "whisper":
+            raise ProviderError(f"{LOCAL[self.provider]} 받아쓰기 엔진이 없습니다. 설정에서 Gemini 또는 whisper.cpp를 선택하세요.")
+        if proc.returncode == 13:
+            raise ProviderError("잘 들리지 않았어요. 다시 말씀해 주세요.")
+        if proc.returncode:
+            raise ProviderError("로컬 음성 인식 실패 · 언어와 모델을 확인하세요.")
+        raw = " ".join(result.decode("utf-8-sig").split())
+        if raw in ("[BLANK_AUDIO]", "[Silence]", "(silence)"):
+            raw = ""
+        clean = re.sub(r"(?i)(?<!\w)(음+|어+|um+|uh+)[,，]?\s+", "", raw).strip()
+        if clean and clean[-1].isalnum():
+            clean += "."
+        return Transcript(raw, clean or raw)
+
+
+def _mono16(data):
+    # The Windows build targets Python 3.12, which includes audioop.
+    import audioop
+    from io import BytesIO
+    import wave
+    from .voice_gate import wav_clip
+
+    with wave.open(BytesIO(data), "rb") as stream:
+        rate = stream.getframerate()
+        channels = stream.getnchannels()
+        pcm = stream.readframes(stream.getnframes())
+        if channels not in (1, 2) or stream.getsampwidth() != 2:
+            raise ProviderError("마이크의 모노 또는 스테레오 16비트 입력이 필요합니다.")
+        if channels == 2:
+            pcm = audioop.tomono(pcm, 2, 0.5, 0.5)
+        if rate != 16000:
+            pcm, _ = audioop.ratecv(pcm, 2, 1, rate, 16000, None)
+        return wav_clip(pcm, 16000, 1).data

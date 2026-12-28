@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .actions import Review, control_word
+from .actions import Review, control_word, asks_for_position
+from .appearance import Level, STYLE, mic_icon
+from .local_voice import LocalVoice, LOCAL
 from .runner import CommandRunner
 from .audio import Microphone
 from .login import Accounts, SERVICES
@@ -36,23 +38,6 @@ from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP, KEYS, Modifier, Shortcut
 from .voice_gate import SpeechGate
 from .win_hotkeys import WindowsHotkeys
 from .windows_data import FocusedEditor, read_key
-
-STYLE = """
-QWidget { background: #142321; color: #eef7f3; font-size: 13px; }
-QLabel#name { font-size: 19px; font-weight: bold; }
-QLabel#phase { color: #b5f4d4; font-weight: bold; }
-QLabel#privacy, QLabel#hint { color: #acd0c3; }
-QLabel#warning { color: #ffd8a0; }
-QPushButton, QComboBox, QLineEdit {
-    border: 1px solid #52776c; border-radius: 6px; padding: 6px 10px; background: #203731;
-}
-QPushButton:checked, QPushButton#primary {
-    background: #aff4d5; color: #10251d; border-color: #aff4d5; font-weight: bold;
-}
-QPushButton#stop { border-color: #ec9f92; color: #ffd5cc; }
-QPushButton:disabled { color: #a1b4ac; background: #22312e; border-color: #43564e; }
-QPushButton:focus, QLineEdit:focus, QComboBox:focus { border-color: #b5f4d4; }
-"""
 
 MODIFIER_OPTIONS = (
     ("단독 키", Modifier.NONE),
@@ -199,9 +184,11 @@ class ControlBar(QWidget):
             self.dictation_key, self.stop_key = DEFAULT_DICTATION, DEFAULT_STOP
         self.hotkeys: WindowsHotkeys | None = None
 
+        self.setObjectName("bar")
         self.setWindowTitle("Screenagent")
+        self.setWindowIcon(mic_icon())
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(510)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
@@ -222,8 +209,8 @@ class ControlBar(QWidget):
         self.modes = QButtonGroup(self)
         self.dictation_mode = self._mode_button(Mode.DICTATION)
         self.agent_mode = self._mode_button(Mode.AGENT)
-        modes.addWidget(self.dictation_mode)
         modes.addWidget(self.agent_mode)
+        modes.addWidget(self.dictation_mode)
         modes.addStretch()
         self.stop_button = self._button("즉시 중단", self._stop)
         self.stop_button.setObjectName("stop")
@@ -232,6 +219,26 @@ class ControlBar(QWidget):
 
         self.privacy = QLabel("데모 · 마이크 꺼짐 · 화면 수집 꺼짐 · 외부 전송 없음")
         self.privacy.setObjectName("privacy")
+        self.voice_panel = QWidget()
+        self.voice_panel.setObjectName("voice")
+        panel = QHBoxLayout(self.voice_panel)
+        panel.setContentsMargins(16, 14, 16, 14)
+        labels = QVBoxLayout()
+        self.headline = QLabel()
+        self.headline.setObjectName("headline")
+        self.example = QLabel()
+        self.example.setTextFormat(Qt.TextFormat.PlainText)
+        self.example.setWordWrap(True)
+        labels.addWidget(self.headline)
+        labels.addWidget(self.example)
+        panel.addLayout(labels, 1)
+        self.level = Level()
+        panel.addWidget(self.level)
+        self.talk = self._button("말로 시작", self._talk)
+        self.talk.setObjectName("talk")
+        self.talk.setIcon(mic_icon())
+        panel.addWidget(self.talk)
+        layout.addWidget(self.voice_panel)
         layout.addWidget(self.privacy)
         self.switch = self._button("", self._switch_provider)
         self.switch.hide()
@@ -321,6 +328,7 @@ class ControlBar(QWidget):
         layout.addWidget(self.screen_context)
 
         self.feedback = QLabel()
+        self.feedback.setObjectName("answer")
         self.feedback.setWordWrap(True)
         self.feedback.setTextFormat(Qt.TextFormat.PlainText)
         self.feedback.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -335,6 +343,8 @@ class ControlBar(QWidget):
         self.shortcut_issue.setWordWrap(True)
         self.shortcut_issue.hide()
         layout.addWidget(self.shortcut_issue)
+        self.session.select(Mode.AGENT)
+        self.intent.setCurrentIndex(self.intent.findData("execute"))
         self._render()
 
     def install_shortcuts(self) -> None:
@@ -387,8 +397,13 @@ class ControlBar(QWidget):
             raise ProviderError("설정에서 화면 모델에 시험 이미지를 보내고 저장하세요.")
         return choice
 
-    def _speech_model(self) -> ModelChoice | LoginChoice:
-        name = self.settings.value("voice/provider", "demo")
+    def _local_voice(self):
+        return self.settings.value("voice/provider", "ko-KR") in LOCAL
+
+    def _speech_model(self) -> ModelChoice | LoginChoice | LocalVoice:
+        name = self.settings.value("voice/provider", "ko-KR")
+        if name in LOCAL:
+            return LocalVoice(name, self.settings.value("voice/binary", ""), self.settings.value("voice/model", ""))
         if name == "vertex":
             return self._login_choice(name)
         if name not in ("gemini", "openai"):
@@ -420,18 +435,14 @@ class ControlBar(QWidget):
 
     def _select_mode(self, mode: Mode) -> None:
         if mode != self.session.mode:
-            self.runner.end_session()
-            self._cancel_capture()
-            self.guide.stop()
+            self._stop()
         self.session.select(mode)
         self._render()
 
     def _toggle_dictation(self) -> None:
         if self.session.mode == Mode.AGENT:
-            self.runner.end_session()
-            self._cancel_capture()
-            self.guide.stop()
-        if self.settings.value("voice/provider", "demo") == "demo":
+            self._stop()
+        if self.settings.value("voice/provider", "ko-KR") == "demo":
             self.session.toggle_dictation()
         elif self.mic.active:
             self._finish_capture()
@@ -472,7 +483,7 @@ class ControlBar(QWidget):
         self.session.select(Mode.DICTATION)
         if self.session.phase == Phase.WORKING or self.jobs.active("audio"):
             return
-        if not self.settings.value("voice/send", False, type=bool):
+        if not self._local_voice() and not self.settings.value("voice/send", False, type=bool):
             self.session.feedback = "설정에서 음성 전송을 켜세요."
             return
         try:
@@ -562,7 +573,8 @@ class ControlBar(QWidget):
         other = self.settings.value("screen/backup", "")
         if self._temporary_provider or not other or other == self.settings.value("screen/provider", "gemini"):
             return
-        self.switch.setText(f"한도 도달 · 이번 관찰부터 { {**NAMES, **SERVICES}.get(other, '')}에 화면 전송")
+        name = {**NAMES, **SERVICES}.get(other, "")
+        self.switch.setText(f"한도 도달 · 이번 관찰부터 {name}에 화면 전송")
         self.switch.show()
 
     def _switch_provider(self):
@@ -598,8 +610,7 @@ class ControlBar(QWidget):
         self.session.stop()
         self._cancel_capture()
         if self.intent.currentData() == "practice":
-            self.runner.end_session()
-            self.guide.stop()
+            self._stop()
         elif self.guide.active:
             self.guide.pause()
             self.guide.resume()
@@ -640,7 +651,16 @@ class ControlBar(QWidget):
         if control == "stop":
             self._stop()
             return
-        if self.intent.currentData() == "execute":
+        if self.runner.review and not control:
+            self.runner.progress = "승인 대기 중입니다. 화면에서 승인하거나 거절하세요."
+            self._render()
+            return
+        if (self.intent.currentData() == "execute" and not (
+                self.guide.active and not self.runner.busy and asks_for_position(goal))):
+            if not self.guide.active and not control:
+                self.session.feedback = "화면 관찰 시작을 누르면 이 명령을 실행할 수 있습니다."
+                self._render()
+                return
             if control == "pause":
                 self.runner.pause()
             elif control == "resume":
@@ -703,6 +723,30 @@ class ControlBar(QWidget):
         self.session.feedback = f"{self.session.feedback}\n{message}" if self.session.feedback else message
         self._render()
 
+    def _talk(self):
+        if self._listening or self._voice_goal:
+            if self._voice_goal:
+                self._finish_voice_goal()
+            else:
+                self._stop()
+            return
+        if not self._local_voice() and not self.settings.value("voice/send", False, type=bool):
+            self.session.feedback = "설정 → 음성과 받아쓰기에서 Windows 로컬 인식 또는 음성 전송을 선택하세요."
+            self._render()
+            return
+        if not self.guide.active:
+            self._toggle_screen()
+        elif not self._listening and self.settings.value("screen/listen", True, type=bool):
+            self._start_listener()
+        if self.guide.active and not self._listening:
+            if self.settings.value("screen/listen", True, type=bool):
+                message = self.session.feedback
+                self._stop()
+                self.session.feedback = message
+            else:
+                self._toggle_voice_goal()
+        self._render()
+
     def _toggle_screen(self) -> None:
         if self.guide.active:
             self._stop()
@@ -723,7 +767,7 @@ class ControlBar(QWidget):
         if not self.guide.active or self.session.phase != Phase.IDLE or self.jobs.active("audio"):
             return
         self.guide.clear_annotation()
-        if not self.settings.value("voice/send", False, type=bool):
+        if not self._local_voice() and not self.settings.value("voice/send", False, type=bool):
             self._show_notice("설정에서 음성 전송을 켜세요.")
             return
         try:
@@ -751,8 +795,7 @@ class ControlBar(QWidget):
     def _start_listener(self) -> None:
         if (not self.guide.active or self.mic.active
                 or not self.settings.value("screen/listen", True, type=bool)
-                or not self.settings.value("voice/send", False, type=bool)
-                or not self.settings.value("screen/send", False, type=bool)):
+                or not (self._local_voice() or self.settings.value("voice/send", False, type=bool))):
             return
         try:
             self._speech_model()
@@ -772,6 +815,7 @@ class ControlBar(QWidget):
     def _voice_samples(self, samples: bytes, rate: int, channels: int) -> None:
         if not self._listening or not self.guide.active:
             return
+        self.level.feed(samples)
         if self.session.phase != Phase.IDLE or self.jobs.active("audio") or self.guide.voice.speaking():
             if self._speech_gate is not None:
                 self._speech_gate.reset()
@@ -795,7 +839,12 @@ class ControlBar(QWidget):
 
         def receive(result, error):
             if error or not result or not result.cleaned:
-                self._show_notice(error or "인식할 음성이 없습니다.")
+                if error and "엔진이 없습니다" in error:
+                    self._stop()
+                    self.session.feedback = error
+                    self._render()
+                    return
+                self.session.feedback = error or "인식할 음성이 없습니다."
             elif self.session.mode == Mode.AGENT and self.guide.active:
                 text = result.cleaned.strip()
                 if wake and not control_word(text):
@@ -830,7 +879,7 @@ class ControlBar(QWidget):
         self.dictation_mode.setChecked(not agent)
         self.agent_controls.setVisible(agent)
         self.dictation_button.setVisible(not agent)
-        demo = self.settings.value("voice/provider", "demo") == "demo"
+        demo = self.settings.value("voice/provider", "ko-KR") == "demo"
         prefix = "받아쓰기 예시" if demo else "녹음"
         self.dictation_button.setText(
             f"{prefix} 종료" if phase == Phase.RECORDING else f"{prefix} 시작"
@@ -838,11 +887,11 @@ class ControlBar(QWidget):
         self.dictation_button.setEnabled(phase != Phase.WORKING)
         self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
-        labels = {**NAMES, **SERVICES}
+        labels = {**NAMES, **SERVICES, **LOCAL}
         screen_service = labels.get(self._temporary_provider or self.settings.value("screen/provider", "gemini"), "")
-        speech_service = labels.get(self.settings.value("voice/provider", "demo"), "")
+        speech_service = labels.get(self.settings.value("voice/provider", "ko-KR"), "")
         sends = []
-        if self.jobs.in_flight("audio"):
+        if self.jobs.in_flight("audio") and not self._local_voice():
             sends.append(f"{speech_service} 음성" if self.jobs.active("audio") else "이전 음성")
         if self.jobs.in_flight("guide", "screen", "plan", "reading"):
             current = any(self.jobs.active(k) for k in ("guide", "screen", "plan", "reading"))
@@ -866,21 +915,45 @@ class ControlBar(QWidget):
                                          and not self.jobs.active("audio"))
         execute = self.intent.currentData() == "execute"
         practice = self.intent.currentData() == "practice"
+        self.voice_panel.setVisible(agent and not practice)
+        self.level.setVisible(self._listening)
+        self.talk.setText("듣기 종료" if self._listening else "녹음 끝내기" if self._voice_goal else "말로 시작")
+        self.talk.setEnabled(self._listening or self._voice_goal or not self.jobs.active("audio"))
+        listening = self._listening or self._voice_goal
+        if self.jobs.active("audio"):
+            self.headline.setText("말씀을 확인하고 있어요")
+        elif listening:
+            self.headline.setText("듣고 있어요" if not self.guide.voice.speaking() else "안내 중")
+        else:
+            self.headline.setText("어떤 작업을 할까요?" if execute else "어디를 찾을까요?")
+        if self._voice_goal:
+            self.example.setText("말을 마치면 녹음 끝내기를 누르세요.")
+        elif self._listening:
+            wake = self.settings.value("screen/wake", "").strip()
+            self.example.setText(("호출어 · " + wake if wake else "그대로 말씀하세요") + "   /   “하지 마”로 중단")
+        elif not execute:
+            self.example.setText("“저장 버튼이 어디 있어?”")
+        else:
+            self.example.setText("“메모장 열어 줘”   ·   “아래로 스크롤”")
+        if not self.guide.active and agent and not practice:
+            env = screen_service if self.settings.value("screen/send", False, type=bool) else "로컬"
+            self.privacy.setText(f"시작 시  {speech_service or '예시'} 음성 · 화면 {env} 관찰  /  마이크 꺼짐 · 외부 전송 없음"
+                                 if not sends else self.privacy.text())
         self.screen_button.setVisible(not practice)
-        self.voice_goal_button.setVisible(not practice)
+        self.voice_goal_button.setVisible(not practice and self.guide.active and not self._listening)
         self.scenarios.setVisible(practice)
         self.command.setVisible(not practice)
         if practice:
             self.run_button.setText("검토 요청")
         elif execute:
             self.run_button.setText("추가 지시" if self.runner.busy else "명령 실행")
-            self.command.setPlaceholderText("예: 메모장 열고 오늘 할 일 세 개를 적어줘")
+            self.command.setPlaceholderText("말하거나 여기에 명령 입력")
         else:
             self.run_button.setText("위치 안내" if self.guide.active else "실행 예시")
             self.command.setPlaceholderText(
                 "예: 저장 버튼이 어디 있어?" if self.guide.active else "예: 메모장에 오늘 할 일 정리해 줘"
             )
-        self.run_button.setEnabled(self.session.phase == Phase.IDLE and not self._voice_goal
+        self.run_button.setEnabled(self.runner.review is None and self.session.phase == Phase.IDLE and not self._voice_goal
                                    and not self.jobs.active("audio"))
         self._review = self.runner.review
         if not self._review and not self.details.document().isEmpty():

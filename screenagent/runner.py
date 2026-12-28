@@ -4,7 +4,7 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .actions import Kind, Review, Step, Takeover, plan, read_screen
+from .actions import VISUAL, local_steps, Kind, Review, Step, Takeover, plan, read_screen
 from .desktop import WindowsDesktop, input_stamp
 from .transport import ProviderError
 from .screen_view import capture
@@ -36,6 +36,8 @@ class CommandRunner(QObject):
         self._generation = 0
         self._screen = None
         self._geometry = None
+        self._local = False
+        self._before_press = None
         self._pending = False
         self._tick = QTimer(self, interval=80)
         self._tick.timeout.connect(self.advance)
@@ -67,6 +69,14 @@ class CommandRunner(QObject):
         self.progress = "현재 화면과 명령을 확인하고 있습니다."
         try:
             self._takeover = Takeover(input_stamp())
+            if not undo:
+                self._steps = local_steps(goal)
+                self._local = bool(self._steps)
+                self._plan_needed = not self._local
+                if self._local:
+                    self.progress = " → ".join(step.label for step in self._steps)
+                elif not self.settings.value("screen/send", False, type=bool):
+                    raise ProviderError("기본 명령으로 인식하지 못했습니다. 복잡한 요청은 화면 모델 연결이 필요합니다.")
         except ProviderError as error:
             self._finish(str(error))
             return
@@ -77,10 +87,23 @@ class CommandRunner(QObject):
         if len(self._goal) + len(goal) > 4000:
             self._finish("명령이 너무 길어 중지했습니다. 더 짧은 지시로 다시 시작하세요.")
             return
+        if self._local and not self.review and not self._approved:
+            try:
+                more = local_steps(goal)
+            except ProviderError as error:
+                self._finish(str(error))
+                return
+            if more and len(self.history) + len(self._steps) + len(more) <= 10:
+                self._steps.extend(more)
+                self._goal += "\n추가 지시 · " + goal
+                self.progress = "진행 중인 작업 뒤에 새 지시를 추가했습니다."
+                self.changed.emit()
+                return
         self._goal += "\n추가 지시 · " + goal
+        self._local = False
         self._plan_needed = True
         self._approved = self.review = None
-        self.jobs.cancel("plan", "reading")
+        self.jobs.cancel("plan", "reading", "probe")
         self._steps.clear()
         if self.phase == Phase.REVIEW:
             self.guide.watch_execution(True)
@@ -91,9 +114,11 @@ class CommandRunner(QObject):
     def stop(self) -> None:
         self._generation += 1
         self._tick.stop()
-        self.jobs.cancel("plan", "desktop", "reading")
+        self.jobs.cancel("plan", "desktop", "reading", "probe")
         self.desktop.paused.clear()
         self.review = self._approved = None
+        self._local = False
+        self._before_press = None
         self._pending = False
         self._goal = ""
         self._steps.clear()
@@ -127,7 +152,7 @@ class CommandRunner(QObject):
         self.guide.watch_execution(False)
         self._automatic = automatic and self.settings.value("screen/resume", True, type=bool)
         self.phase = Phase.PAUSED
-        self.jobs.cancel("plan", "reading")
+        self.jobs.cancel("plan", "reading", "probe")
         self.review = self._approved = None
         self.progress = "사용자 조작이 끝나기를 기다립니다." if self._automatic else "작업을 일시정지했습니다."
         self.changed.emit()
@@ -166,7 +191,7 @@ class CommandRunner(QObject):
             self._finish(f"승인 연습 완료 · {expected.action} · {expected.target}")
             return
         try:
-            if self.desktop.review(self._steps[0]) != expected:
+            if self._steps[0].kind not in (Kind.PRESS, Kind.FILL) and self.desktop.review(self._steps[0]) != expected:
                 raise ProviderError("대상이나 내용이 달라져 승인을 취소했습니다.")
             self._takeover = Takeover(input_stamp())
         except RuntimeError as error:
@@ -196,10 +221,16 @@ class CommandRunner(QObject):
                 self.pause(automatic=True)
                 return
             if (now < self._ready_at or self.jobs.in_flight("desktop") or
-                    any(self.jobs.active(k) for k in ("plan", "reading", "desktop", "audio"))):
+                    any(self.jobs.active(k) for k in ("plan", "reading", "desktop", "audio", "probe"))):
                 return
             if self._pending:
-                self.guide.observe(self._snapshot(), now, after_step=True)
+                frame = self._snapshot()
+                if self._before_press is not None:
+                    if frame.jpeg(640) == self._before_press:
+                        raise ProviderError("버튼 요청 뒤 화면 변화를 확인하지 못했습니다. 자동 재시도하지 않습니다.")
+                    self._before_press = None
+                if not self._plan_needed:
+                    self.guide.observe(frame, now, after_step=True)
                 self._pending = False
             if self._plan_needed:
                 self._request_plan()
@@ -227,6 +258,19 @@ class CommandRunner(QObject):
             if error:
                 self._finish(error)
                 return
+            if steps[0].kind == Kind.DONE:
+                self._finish(steps[0].value if self.history else "실행할 동작을 확인하지 못했습니다.")
+                return
+            if len(self.history) + len(steps) > 10:
+                self._finish("10단계에 도달하여 멈췄습니다. 진행 상황을 확인하세요.")
+                return
+            if any(step.kind in VISUAL for step in steps) and len(steps) != 1:
+                self._finish("화면을 조작할 때는 한 번에 한 단계씩만 요청할 수 있습니다.")
+                return
+            if steps[0].kind in VISUAL and steps[0].kind != Kind.SCROLL and self.history:
+                if self.history[-1] == f"{steps[0].label} · {steps[0].value}":
+                    self._finish("같은 조작이 반복되어 중단했습니다. 화면을 확인하세요.")
+                    return
             self._steps = steps.copy()
             self._plan_needed = False
             self.progress = " → ".join(step.label for step in steps)
@@ -239,6 +283,24 @@ class CommandRunner(QObject):
         step = self._steps[0]
         if step.kind != Kind.READ and not self.settings.value("screen/control", True, type=bool):
             raise ProviderError("읽기 전용입니다. 설정에서 Windows 앱 조작을 허용해야 합니다.")
+        if step.kind in (Kind.PRESS, Kind.FILL) and not self._approved:
+            name = self._screen.name()
+            desktop = self.desktop
+            self.progress = "실제 창에서 대상과 위치를 확인하고 있습니다."
+
+            def ready(review, error):
+                if error:
+                    self._finish(error)
+                    return
+                self.guide.watch_execution(False)
+                self.review = review
+                self.progress = "아래 창과 작업 내용을 확인하세요."
+                self.phase = Phase.REVIEW
+                self.changed.emit()
+                self.review_requested.emit()
+
+            self.jobs.start("probe", lambda cancel: desktop.prepare_button(step, name, cancel), ready)
+            return
         review = self.desktop.review(step)
         if review and review != self._approved:
             self.guide.watch_execution(False)
@@ -248,7 +310,9 @@ class CommandRunner(QObject):
             self.changed.emit()
             self.review_requested.emit()
             return
-        self._snapshot()
+        before = self._snapshot()
+        if step.kind == Kind.PRESS:
+            self._before_press = before.jpeg(640)
         approved, self._approved = self._approved, None
         number = len(self.history) + 1
         self.progress = f"{number}단계 · {step.label} 확인 중"
@@ -263,6 +327,8 @@ class CommandRunner(QObject):
             self.history.append(result)
             if not self._plan_needed:
                 self._steps.pop(0)
+                if step.kind in VISUAL and not self._local:
+                    self._plan_needed = True
             self._pending = True
             self._ready_at = monotonic() + 0.25
             if self.phase == Phase.WORKING:

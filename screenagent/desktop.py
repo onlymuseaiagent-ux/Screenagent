@@ -14,7 +14,8 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
 
-from .actions import Kind, Review, Step, calculation, validate_address
+from .navigation import NAVIGATE, button_review, target
+from .actions import VISUAL, Kind, Review, Step, calculation, validate_address
 from .transport import ProviderError
 from .windows_data import FocusedEditor
 
@@ -118,11 +119,11 @@ if (-not (Test-Display $target)) { exit 5 }
 """
 
 
-def _run_uia(system: Path, request: dict, cancel: Event, paused: Event) -> str:
+def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_UIA) -> str:
     _check(cancel)
     shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     with subprocess.Popen(
-        [str(shell), "-NoProfile", "-NonInteractive", "-Command", _UIA],
+        [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW,
     ) as process:
@@ -155,6 +156,8 @@ def _run_uia(system: Path, request: dict, cancel: Event, paused: Event) -> str:
                 if line is None:
                     break
                 if line == "ready":
+                    while paused.is_set() and not cancel.wait(0.05):
+                        deadline = monotonic() + 20
                     _check(cancel)
                     process.stdin.write(b"next\n")
                     process.stdin.flush()
@@ -191,6 +194,10 @@ class WindowsDesktop:
         self._api = api = self._editor._api
         api.IsWindowVisible.argtypes = [W.HWND]
         api.IsWindowVisible.restype = W.BOOL
+        api.IsIconic.argtypes = [W.HWND]
+        api.GetWindow.argtypes = [W.HWND, W.UINT]
+        api.GetWindow.restype = W.HWND
+        api.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
         api.GetParent.argtypes = [W.HWND]
         api.GetParent.restype = W.HWND
         api.IsChild.argtypes = [W.HWND, W.HWND]
@@ -236,6 +243,11 @@ class WindowsDesktop:
         pid = W.DWORD()
         self._api.GetWindowThreadProcessId(handle, C.byref(pid))
         return pid.value
+
+    def title(self, handle):
+        buf = C.create_unicode_buffer(1024)
+        self._api.GetWindowTextW(handle, buf, len(buf))
+        return buf.value
 
     def _class(self, handle: int) -> str:
         buffer = C.create_unicode_buffer(128)
@@ -312,6 +324,34 @@ class WindowsDesktop:
         self.note = Note(note.window, note.field, note.pid, expected, None if undo else note.text)
         return "마지막 메모 입력을 되돌렸습니다." if undo else "메모장에 추가한 내용을 확인했습니다."
 
+    def prepare_button(self, step, display, cancel):
+        if sys.platform != "win32" or step.kind not in (Kind.PRESS, Kind.FILL):
+            raise ProviderError("Windows에서만 버튼을 확인할 수 있습니다.")
+        request = target(self, step, display)
+        key = _run_uia(self._system, dict(request, probe=True), cancel, self.paused, NAVIGATE)
+        return button_review(request, key)
+
+    def _navigate(self, step, display, cancel, approved):
+        request = target(self, step, display)
+        if step.kind in (Kind.PRESS, Kind.FILL):
+            if not approved or not approved.binding:
+                raise ProviderError("버튼을 누르려면 먼저 승인하세요.")
+            _, key = json.loads(approved.binding)
+            if approved != button_review(request, key):
+                raise ProviderError("승인한 창 또는 버튼이 바뀌었습니다.")
+            request["identity"] = key
+        self._before_action(cancel)
+        outcome = _run_uia(self._system, request, cancel, self.paused, NAVIGATE)
+        expected = {Kind.SWITCH: "focused", Kind.TAB: "selected", Kind.EXPAND: "expanded",
+                    Kind.SCROLL: "scrolled", Kind.PRESS: "invoked", Kind.FILL: "filled"}
+        if outcome != expected[step.kind] or (
+                step.kind == Kind.SWITCH and self._api.GetForegroundWindow() != request["hwnd"]):
+            raise ProviderError("Windows에서 조작 결과를 확인할 수 없습니다.")
+        if step.kind == Kind.FILL:
+            return f"{step.label} · {request['value']}"
+        label = {"up": "위로", "down": "아래로"}.get(step.value, step.value)
+        return f"{step.label} · {label}"
+
     def review(self, step: Step) -> Review | None:
         if step.kind == Kind.EDGE:
             validate_address(step.value)
@@ -330,6 +370,8 @@ class WindowsDesktop:
             raise ProviderError("선택한 Windows 모니터의 이름을 확인할 수 없습니다.")
         if re.fullmatch(r"DISPLAY[0-9]+", display, re.I):
             display = "\\\\.\\" + display
+        if step.kind in VISUAL:
+            return self._navigate(step, display, cancel, approved)
         if self.review(step) != approved:
             raise ProviderError("승인한 대상이나 내용이 달라졌습니다.")
         self._before_action(cancel)

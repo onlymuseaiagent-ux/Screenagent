@@ -211,6 +211,9 @@ class PreferencesDialog(QDialog):
         self.provider.currentIndexChanged.connect(lambda: self.send_audio.setChecked(False))
         self.continuous = self._option("screen/continuous", "계속 캡처 (끄면 요청 및 단계 확인 시만)", True)
         self.control = self._option("screen/control", "명령 실행에서 Windows 앱 조작 허용", True)
+        self.direct = self._option("screen/direct", "접근성 기능 대신 화면 좌표로 마우스·키보드 조작", True)
+        self.control.toggled.connect(self.direct.setEnabled)
+        self.direct.setEnabled(self.control.isChecked())
         for name, page in self.accounts.items():
             page.erase.toggled.connect(lambda checked, p=name: self._erase_changed(p, checked))
         self.background = self._option("screen/background", "대기 중에도 화면 요약 요청", True)
@@ -229,6 +232,7 @@ class PreferencesDialog(QDialog):
         form.addRow("한도 도달 시 제안", self.backup)
         form.addRow("", self.continuous)
         form.addRow("", self.control)
+        form.addRow("", self.direct)
         form.addRow("", self.auto_resume)
         self.continuous.toggled.connect(self.fast.setEnabled)
         self.fast.setEnabled(self.continuous.isChecked())
@@ -412,6 +416,7 @@ class PreferencesDialog(QDialog):
             ("voice/send", self.send_audio), ("screen/send", self.send_screen),
             ("screen/background", self.background), ("screen/voice", self.speak_guide),
             ("screen/listen", self.auto_listen), ("screen/control", self.control),
+            ("screen/direct", self.direct),
             ("screen/continuous", self.continuous), ("screen/fast", self.fast),
             ("screen/resume", self.auto_resume),
         ):

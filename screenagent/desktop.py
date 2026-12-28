@@ -14,6 +14,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
 
+from .direct_actions import ordinary_button, ordinary_field
 from .navigation import NAVIGATE, button_review, target, window_key
 from .actions import VISUAL, Kind, Review, Step, calculation, validate_address
 from .transport import ProviderError
@@ -348,6 +349,14 @@ class WindowsDesktop:
             raise ProviderError("계획을 세운 뒤 대상 창이 바뀌었습니다. 화면을 확인하고 다시 요청하세요.")
         return request
 
+    def navigation_needs_approval(self, step):
+        if step.kind == Kind.PRESS:
+            return not ordinary_button(step.value)
+        if step.kind == Kind.FILL:
+            label, _, text = step.value.partition("\n")
+            return not ordinary_field(label, text)
+        return False
+
     def prepare_button(self, step, display, cancel):
         if sys.platform != "win32" or step.kind not in (Kind.PRESS, Kind.FILL):
             raise ProviderError("Windows에서만 버튼을 확인할 수 있습니다.")
@@ -357,7 +366,9 @@ class WindowsDesktop:
 
     def _navigate(self, step, display, cancel, approved):
         request = self._navigation_target(step, display)
-        if step.kind in (Kind.PRESS, Kind.FILL):
+        if step.kind in (Kind.PRESS, Kind.FILL) and not self.navigation_needs_approval(step):
+            request["ordinary"] = True
+        elif step.kind in (Kind.PRESS, Kind.FILL):
             if not approved or not approved.binding:
                 raise ProviderError("화면을 조작하려면 먼저 승인하세요.")
             _, key = json.loads(approved.binding)

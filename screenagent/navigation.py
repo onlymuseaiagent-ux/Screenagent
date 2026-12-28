@@ -144,13 +144,13 @@ if ($q.mode -in @('select_tab','select_item')) {
     Start-Sleep -Milliseconds 180
     if ($menu.Current.ExpandCollapseState -ne [System.Windows.Automation.ExpandCollapseState]::Expanded) { exit 11 }
     [Console]::WriteLine('expanded')
-} elseif ($q.mode -eq 'fill_empty' -and $q.identity -ceq $identity) {
+} elseif ($q.mode -eq 'fill_empty' -and ($q.ordinary -or $q.identity -ceq $identity)) {
     if ($edit.Current.IsReadOnly -or $edit.Current.Value.Length -ne 0) { exit 14 }
     $edit.SetValue($q.literal)
     Start-Sleep -Milliseconds 140
     if ($edit.Current.Value -cne $q.literal) { exit 15 }
     [Console]::WriteLine('filled')
-} elseif ($q.mode -eq 'press_button' -and $q.identity -ceq $identity) {
+} elseif ($q.mode -eq 'press_button' -and ($q.ordinary -or $q.identity -ceq $identity)) {
     $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     [Console]::WriteLine('invoked')
 } else { exit 12 }
@@ -197,5 +197,5 @@ def button_review(request, identity):
         return Review("빈 입력란에 한 번 입력", request["title"] + " · " + request["value"],
                       request["literal"] + "\n앱에서 입력 중 내용을 외부로 보낼 수 있습니다.", binding=binding)
     return Review("버튼 한 번 누르기", request["title"], request["value"] +
-                  "\n이 창의 내용을 확인하세요. 삭제·결제·전송 등 중요한 작업은 거절하고 직접 진행하세요.",
+                  "\n이 동작이 적용될 창과 버튼을 확인하세요.",
                   binding=binding)

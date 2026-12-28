@@ -43,6 +43,7 @@ class CommandRunner(QObject):
         self._geometry = None
         self._local = False
         self._before_press = None
+        self._unverified_frame = None
         self._direct_snapshot = None
         self._flash = None
         self._flash_before = None
@@ -147,6 +148,7 @@ class CommandRunner(QObject):
         self.review = self._approved = None
         self._local = False
         self._before_press = None
+        self._unverified_frame = None
         self._direct_snapshot = None
         self._flash = None
         self._flash_before = None
@@ -272,6 +274,10 @@ class CommandRunner(QObject):
                         summary = "입력을 보냈고 화면 변화를 확인했습니다."
                     self.history[-1] += " · " + summary
                     self._flash_before = None
+                if self._unverified_frame is not None:
+                    if frame.jpeg(640) == self._unverified_frame:
+                        raise ProviderError("직접 입력 뒤 화면이 바뀌지 않아 결과를 확인할 수 없습니다. 자동 재시도하지 않습니다.")
+                    self._unverified_frame = None
                 if self._before_press is not None:
                     if frame.jpeg(640) == self._before_press:
                         raise ProviderError("버튼 요청 뒤 화면 변화를 확인하지 못했습니다. 자동 재시도하지 않습니다.")
@@ -386,7 +392,10 @@ class CommandRunner(QObject):
             native = WindowsInput(desktop)
             focus = native.focus()
             if not only:
-                region = native.window_region(display, focus, size)
+                try:
+                    region = native.window_region(display, focus, size)
+                except (ProviderError, OSError):
+                    region = None  # Optional optimization, preserve the full-frame path.
                 if region:
                     hwnd = focus[0]
                     region_window = (hwnd, desktop._pid(hwnd), desktop.title(hwnd))
@@ -475,8 +484,13 @@ class CommandRunner(QObject):
             return
         if step.direct:
             action = step.direct
-            key_target = identity[:3] if step.kind == Kind.TYPE else identity
-            key = (step.kind, key_target, action.argument)
+            key = (step.kind, identity[:3], action.argument)
+            if step.kind == Kind.MOUSE_CLICK:
+                x, y = identity[3:]
+                if any(old[:3] == key and abs(old[3] - x) <= 12 and abs(old[4] - y) <= 12
+                       for old in self._dispatched if len(old) == 5):
+                    raise ProviderError("같은 위치에서 이미 클릭을 시도했습니다. 화면을 확인하세요.")
+                key = (*key, x, y)
         else:
             key = (step.kind, identity, step.value)
         # Scrolling is intentionally repeatable, under the existing per-goal step limit.
@@ -530,10 +544,10 @@ class CommandRunner(QObject):
         )
         if self._flash:
             # For a direct local command, the original pointer/focus and native child are the target.
-            if not self._approved and step.kind == Kind.MOUSE_CLICK:
+            if not self._approved and step.kind in (Kind.MOUSE_CLICK, Kind.MOUSE_SCROLL):
                 cursor_target, _ = native.flash_target(step.kind, self._screen.name())
                 if bound != cursor_target:
-                    raise ProviderError("클릭하기 전에 포인터가 움직였습니다. 다시 요청하세요.")
+                    raise ProviderError("마우스 입력 전에 포인터가 움직였습니다. 위치를 다시 지정해 주세요.")
             if risk and original.fingerprint != latest.fingerprint:
                 raise ProviderError("승인할 화면이 바뀌었습니다. FlashPath 명령을 다시 요청하세요.")
         elif (original.patch(mark) != latest.patch(mark)
@@ -559,7 +573,8 @@ class CommandRunner(QObject):
         generation = self._generation
         self._approved = None
         self.progress = f"FlashPath · {operation.target}" if self._flash else f"{step.label} · {operation.target}"
-        before = latest.jpeg(640) if self._flash else None
+        local_flash = self._flash is not None
+        before = latest.jpeg(640)
 
         def execute(cancel):
             prior = native.edit_value(current, focus) if step.kind == Kind.TYPE else None
@@ -589,7 +604,7 @@ class CommandRunner(QObject):
             stamp, verified = result
             if stamp is not None:
                 self._takeover.last = stamp
-            if before is not None:
+            if local_flash:
                 self.history.append(f"FlashPath · {operation.target}")
                 self._steps.clear()
                 self._direct_snapshot = None
@@ -602,6 +617,8 @@ class CommandRunner(QObject):
                 self._ready_at = monotonic() + 0.18
                 self.changed.emit()
                 return
+            if not verified:
+                self._unverified_frame = before
             status = "Windows 입력값 확인" if verified else "화면 확인 대기"
             self.history.append(f"{step.label} · {operation.target} ({status})")
             self._outcome = None if verified else {"action": step.kind.value, "target": operation.target,

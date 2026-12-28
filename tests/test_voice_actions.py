@@ -71,3 +71,40 @@ class VoiceActions(TestCase):
         with self.assertRaisesRegex(ProviderError, "바뀌었습니다"):
             driver._navigate(step, "DISPLAY1", Event(), None)
         run.assert_not_called()
+
+    def test_ambiguous_input_prefix_does_not_turn_an_instruction_into_typing(self):
+        from screenagent.flashpath import match_command
+
+        self.assertIsNone(match_command("입력 상태를 확인해 줘"))
+        self.assertEqual(match_command("입력: 안녕하세요").argument, "안녕하세요")
+        self.assertEqual(match_command('입력 "안녕하세요"').argument, "안녕하세요")
+
+    def test_voice_cancel_interrupts_a_blocked_process_pipe(self):
+        from threading import Event, Thread
+        from unittest.mock import Mock
+        from screenagent.local_voice import _read_voice_process
+
+        cancel = Event()
+        writing, released = Event(), Event()
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.kill.side_effect = released.set
+
+        def blocked(input):
+            writing.set()
+            if not released.wait(2):
+                raise OSError("test pipe timeout")
+            return b"", None
+
+        def stop():
+            if writing.wait(1):
+                cancel.set()
+
+        proc.communicate.side_effect = blocked
+        stopper = Thread(target=stop, daemon=True)
+        stopper.start()
+        with self.assertRaisesRegex(ProviderError, "중단"):
+            _read_voice_process(proc, b"test audio", cancel)
+        stopper.join(1)
+        proc.kill.assert_called_once()
+        proc.communicate.assert_called_once_with(input=b"test audio")

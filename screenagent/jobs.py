@@ -49,7 +49,10 @@ class Jobs(QObject):
         for future in tuple(self._jobs):
             if not future.done():
                 continue
-            label, cancel, complete = self._jobs.pop(future)
+            entry = self._jobs.pop(future, None)
+            if entry is None:
+                continue
+            label, cancel, complete = entry
             if cancel.is_set() or future.cancelled():
                 continue
             try:

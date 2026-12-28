@@ -233,6 +233,8 @@ class ControlBarTests(TestCase):
         self.bar.intent.setCurrentIndex(self.bar.intent.findData("execute"))
         self.bar.screen_button.click()
         driver = self.bar.runner.desktop
+        driver.inspect_window = Mock(return_value=(None, None))
+        driver._editor._api = None
         driver.perform = Mock(side_effect=lambda step, *_: step.label + " 확인")
         self.bar.command.setText("명령")
         self.bar.run_button.click()
@@ -583,3 +585,145 @@ class ControlBarTests(TestCase):
         invoked = driver.perform.call_args.args[0]
         self.assertEqual(invoked.window, (5, 10, "Windows 설정"))
         self.assertEqual(planner.call_args.kwargs["controls"], context)
+
+    def test_flashpath_speech_scroll_uses_shared_executor_without_network(self):
+        import struct
+        from unittest.mock import Mock
+        from PySide6.QtGui import QImage
+        from screenagent.direct_input import Target
+        from screenagent.providers import Transcript
+        from screenagent.screen_view import CapturedScreen
+
+        self.bar.settings.setValue("voice/provider", "ko-KR")
+        self.bar.settings.setValue("screen/send", True)
+        self.bar.settings.setValue("screen/voice", False)
+        self.bar.agent_mode.click()
+        self.bar.intent.setCurrentIndex(self.bar.intent.findData("flash"))
+        screen = self.app.primaryScreen()
+        frame = CapturedScreen(QImage(320, 200, QImage.Format.Format_RGB32), bytes(240), screen.geometry().getRect())
+        frame.image.fill(0xff142321)
+        self.enterContext(patch("screenagent.runner.capture", return_value=frame))
+        self.enterContext(patch("screenagent.runner.input_stamp", return_value=42))
+        network = self.enterContext(patch("screenagent.transport.build_opener"))
+        mic = Mock(active=False)
+        mic.start.side_effect = lambda **options: setattr(mic, "active", True)
+        mic.cancel.side_effect = lambda: setattr(mic, "active", False)
+        self.bar.mic = mic
+        recognition = self.enterContext(patch("screenagent.local_voice.LocalVoice.transcribe",
+            return_value=Transcript("위로 두 칸 더 스크롤", "위로 두 칸 더 스크롤.")))
+        target = Target(50, 50, 10, 22, "문서", 11)
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.flash_target.return_value = (target, (10, 11))
+        native.flash_role.return_value = "other"
+        native.target_at.return_value = target
+
+        self.bar.talk.click()
+        self.assertTrue(self.bar.guide.local_only)
+        sound = struct.pack("<h", 1800) * 320 * 20 + bytes(640 * 23)
+        self.bar._voice_samples(sound, 16000, 1)
+        self._wait_for(lambda: native.perform.called and not self.bar.runner.busy)
+        self.assertEqual(native.perform.call_args.args[0], "mouse_scroll")
+        self.assertEqual(native.perform.call_args.args[1].ticks, 2)
+        self.assertEqual(native.perform.call_args.args[1].argument, "up")
+        self.assertIn("화면 변화는 확인되지 않았습니다", self.bar.feedback.text())
+        recognition.assert_called_once()
+        native.perform.assert_called_once()
+        network.assert_not_called()
+
+    def test_direct_click_cannot_replan_without_visible_result(self):
+        from screenagent.actions import Kind, Step
+        from screenagent.direct_actions import DirectAction
+        from screenagent.direct_input import Target
+
+        target = Target(100, 100, 10, 22, "문서", 11)
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.target.return_value = target
+        action = DirectAction(330, 500, "보기 탭", "tab", "ordinary", "보기 탭 표시", "left")
+        planner, driver = self._execution_mode([Step(Kind.MOUSE_CLICK, "보기 탭", direct=action)])
+        self._wait_for(lambda: native.perform.called and not self.bar.runner.busy)
+        self.assertIn("자동 재시도하지 않습니다", self.bar.feedback.text())
+        native.perform.assert_called_once()
+        planner.assert_called_once()
+        driver.perform.assert_not_called()
+
+    def test_direct_text_uses_local_value_and_deduplicates_same_control(self):
+        from screenagent.actions import Kind, Step
+        from screenagent.direct_actions import DirectAction
+        from screenagent.direct_input import Target
+
+        target = Target(100, 100, 10, 22, "문서", 11)
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.target.return_value = target
+        native.edit_value.side_effect = [(b"", 0, 0), ("안녕".encode("utf-16-le"), 2, 2)]
+        action = DirectAction(330, 500, "검색어", "field", "ordinary", "입력란에 안녕 표시", "안녕")
+        step = Step(Kind.TYPE, "검색어", direct=action)
+        planner, _ = self._execution_mode([step])
+        self._wait_for(lambda: native.perform.called and not self.bar.runner.busy)
+        self.assertIn("이미 시도한 입력", self.bar.feedback.text())
+        native.perform.assert_called_once()
+        self.assertIsNone(planner.call_args.kwargs["outcome"])
+        self.assertIn("Windows 입력값 확인", planner.call_args.args[2][0])
+
+
+    def test_cropped_plan_maps_coordinates_back_to_monitor(self):
+        from screenagent.actions import Kind, Step
+        from screenagent.direct_actions import DirectAction
+        from screenagent.direct_input import Target
+
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.focus.return_value = (10, 11)
+        native.window_region.return_value = (60, 24, 180, 120)
+        native.target.return_value = Target(150, 84, 10, 22, "문서", 11)
+        action = DirectAction(500, 500, "보기 탭", "tab", "ordinary", "보기 탭 표시", "left")
+        planner, desktop = self._execution_mode([Step(Kind.MOUSE_CLICK, "보기 탭", direct=action)])
+        desktop._editor._api = object()
+        desktop._pid = lambda hwnd: 22
+        desktop.title = lambda hwnd: "문서"
+        desktop.inspect_window = lambda display, cancel: ((10, 22, "문서"), None)
+        self._wait_for(lambda: native.perform.called and not self.bar.runner.busy)
+        self.assertTrue(planner.call_args.kwargs["cropped"])
+        dispatched = native.perform.call_args.args[1]
+        self.assertEqual((dispatched.x, dispatched.y), (500, 350))
+
+    def test_direct_review_is_invalidated_when_window_changes(self):
+        from screenagent.actions import Kind, Step
+        from screenagent.direct_actions import DirectAction
+        from screenagent.direct_input import Target
+
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.target.return_value = Target(100, 100, 10, 22, "문서", 11)
+        action = DirectAction(330, 500, "제출", "button", "send", "제출 완료 안내", "left")
+        self._execution_mode([Step(Kind.MOUSE_CLICK, "제출", direct=action)])
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        native.target.return_value = Target(100, 100, 12, 23, "다른 문서", 14)
+        self.bar.allow.click()
+        self._wait_for(lambda: not self.bar.runner.busy)
+        self.assertIn("대상 창", self.bar.feedback.text())
+        native.perform.assert_not_called()
+
+    def test_stop_cancels_in_flight_direct_input_and_blocks_next_plan(self):
+        from threading import Event
+        from PySide6.QtTest import QTest
+        from screenagent.actions import Kind, Step
+        from screenagent.direct_actions import DirectAction
+        from screenagent.direct_input import Target
+
+        started, cancelled = Event(), Event()
+        native = self.enterContext(patch("screenagent.runner.WindowsInput")).return_value
+        native.target.return_value = Target(100, 100, 10, 22, "문서", 11)
+
+        def wait_for_stop(*args):
+            started.set()
+            if args[-1].wait(2):
+                cancelled.set()
+
+        native.perform.side_effect = wait_for_stop
+        action = DirectAction(330, 500, "보기 탭", "tab", "ordinary", "보기 탭 표시", "left")
+        planner, _ = self._execution_mode([Step(Kind.MOUSE_CLICK, "보기 탭", direct=action)])
+        self._wait_for(started.is_set)
+        self.bar.stop_button.click()
+        self._wait_for(cancelled.is_set)
+        QTest.qWait(120)
+        self.assertFalse(self.bar.guide.active)
+        self.assertFalse(self.bar.runner.busy)
+        planner.assert_called_once()

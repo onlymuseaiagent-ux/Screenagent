@@ -119,5 +119,8 @@ def match_command(text, extension=""):
             words = r"\s+".join(re.escape(word) for word in alias.split())
             match = re.fullmatch(words + r"[\s:]+\s*(.+)", text.strip(), re.IGNORECASE)
             if match:
+                # Bare "입력" is also a noun in ordinary requests such as "입력 상태를 확인해 줘".
+                if alias == "입력" and not re.match(words + r'\s*[:“"‘\']', text.strip()):
+                    continue
                 return _spoken(command, match[1])
     return None

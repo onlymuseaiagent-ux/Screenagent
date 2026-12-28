@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Event, Thread
 from time import monotonic
 
 from .providers import Transcript
@@ -87,20 +88,7 @@ class LocalVoice:
         except OSError:
             raise ProviderError("음성 인식기를 시작하지 못했습니다. Windows용 파일과 실행 환경을 확인하세요.") from None
         with worker as proc:
-            deadline = monotonic() + 75
-            try:
-                while not cancel.is_set() and monotonic() < deadline:
-                    try:
-                        result, _ = proc.communicate(input=audio, timeout=0.2)
-                        break
-                    except subprocess.TimeoutExpired:
-                        audio = None
-                else:
-                    raise ProviderError("음성 인식이 중단되었거나 대기 시간을 초과했습니다.")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.communicate()
+            result = _read_voice_process(proc, audio, cancel)
         if proc.returncode & 0xffffffff == 0xc0000135:
             raise ProviderError("Whisper를 실행할 DLL이 없습니다. Microsoft Visual C++ x64 런타임을 확인하세요.")
         if proc.returncode & 0xffffffff == 0xc000001d:
@@ -119,6 +107,36 @@ class LocalVoice:
             clean += "."
         return Transcript(raw, clean or raw)
 
+
+
+def _read_voice_process(proc, audio, cancel):
+    # Popen.communicate writes stdin synchronously on Windows, even with a timeout.
+    done = Event()
+    outputs = []
+
+    def exchange():
+        try:
+            output, _ = proc.communicate(input=audio)
+            outputs.append(output)
+        except (OSError, ValueError):
+            pass
+        finally:
+            done.set()
+
+    thread = Thread(target=exchange, daemon=True)
+    thread.start()
+    deadline = monotonic() + 75
+    while not cancel.is_set() and monotonic() < deadline:
+        if done.wait(0.05):
+            break
+    if cancel.is_set() or not done.is_set():
+        if proc.poll() is None:
+            proc.kill()
+        thread.join(1)
+        raise ProviderError("음성 인식이 중단되었거나 대기 시간을 초과했습니다.")
+    if not outputs:
+        raise ProviderError("음성 인식기에서 녹음 데이터를 처리하지 못했습니다.")
+    return outputs[0]
 
 def _mono16(data):
     # The Windows build targets Python 3.12, which includes audioop.

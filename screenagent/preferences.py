@@ -11,6 +11,9 @@ from PySide6.QtWidgets import (
 )
 
 from .jobs import Jobs
+from .login import SERVICES
+from .account_page import LoginPage
+from .cloud_models import LoginChoice
 from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice, check_image, check_key, check_model, list_models
 from .transport import ProviderError, usage
 from .windows_data import store_key
@@ -97,10 +100,29 @@ class PreferencesDialog(QDialog):
             page = Account(name, settings, keys.get(name, ""))
             self.accounts[name] = page
             self.account_pages.addWidget(page)
+        self.login_pages = {}
+        account_tab = QWidget()
+        account_layout = QVBoxLayout(account_tab)
+        self.login_tabs = QTabWidget()
+        for name, label in SERVICES.items():
+            self.screen_provider.addItem(label, name)
+            page = LoginPage(name, settings, parent.logins, self.jobs)
+            self.login_pages[name] = page
+            self.login_tabs.addTab(page, label)
+            page.probe.clicked.connect(lambda checked=False, p=page: self._probe_login(p))
+            page.changed.connect(lambda p: self._erase_changed(p, True))
+        account_layout.addWidget(self.login_tabs)
+        warning = QLabel("시험 이미지는 색상 도형 한 장입니다. 요청은 플랜 한도나 사용료에 반영됩니다.")
+        warning.setWordWrap(True)
+        account_layout.addWidget(warning)
+        account_layout.addStretch()
+        self.tabs.addTab(account_tab, "계정 연결")
         index = self.screen_provider.findData(settings.value("screen/provider", "gemini"))
         self.screen_provider.setCurrentIndex(max(index, 0))
         self.account_selector.currentIndexChanged.connect(self.account_pages.setCurrentIndex)
-        self.account_selector.setCurrentIndex(max(index, 0))
+        self.account_selector.setCurrentIndex(max(0, self.account_selector.findData(self.screen_provider.currentData())))
+        if self.screen_provider.currentData() in SERVICES:
+            self.login_tabs.setCurrentWidget(self.login_pages[self.screen_provider.currentData()])
         self.fetch = QPushButton("모델 목록 조회")
         self.test = QPushButton("시험 이미지 전송")
         self.fetch.clicked.connect(lambda: self._check(False))
@@ -123,6 +145,7 @@ class PreferencesDialog(QDialog):
         self.provider.addItem("오프라인 예시", "demo")
         self.provider.addItem("Gemini", "gemini")
         self.provider.addItem("OpenAI", "openai")
+        self.provider.addItem("Gemini · Google Cloud", "vertex")
         self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", "demo"))))
         self.send_audio = self._option("voice/send", "받아쓰기와 음성 명령 전송", False)
         self.auto_insert = self._option("voice/auto_insert", "입력란이 그대로면 자동 삽입", True)
@@ -168,6 +191,12 @@ class PreferencesDialog(QDialog):
         form = QFormLayout(screen_tab)
         form.addRow("관찰 모니터", self.display)
         form.addRow("화면 분석 · 계획", self.screen_provider)
+        self.backup = QComboBox()
+        self.backup.addItem("사용 안 함", "")
+        for name, label in {**NAMES, **SERVICES}.items():
+            self.backup.addItem(label, name)
+        self.backup.setCurrentIndex(max(0, self.backup.findData(settings.value("screen/backup", ""))))
+        form.addRow("한도 도달 시 제안", self.backup)
         form.addRow("", self.continuous)
         form.addRow("", self.control)
         form.addRow("", self.auto_resume)
@@ -213,8 +242,25 @@ class PreferencesDialog(QDialog):
 
     def _busy(self):
         busy = self.jobs.active("check")
-        for control in (self.test, self.fetch, self.account_pages, self.save, self.account_selector):
+        for control in (self.login_tabs, self.test, self.fetch, self.account_pages, self.save, self.account_selector):
             control.setEnabled(not busy)
+
+    def _probe_login(self, page):
+        try:
+            choice = page.choice()
+            png, expected = test_pattern()
+        except ProviderError as error:
+            page.status.setText(str(error))
+            return
+        self.verified.discard(choice)
+        page.status.setText("시험 이미지 전송 중…")
+
+        def complete(result, error):
+            if not error:
+                self.verified.add(choice)
+            page.status.setText(error or "시험 이미지와 JSON 응답 확인")
+
+        self.jobs.start("check", lambda cancel: check_image(choice, png, expected, cancel), complete)
 
     def _check(self, image: bool):
         page = self.account_pages.currentWidget()
@@ -262,16 +308,22 @@ class PreferencesDialog(QDialog):
                         if model in keys.values():
                             raise ProviderError("모델 ID와 API 키는 다른 값이어야 합니다.")
                         check_model(name, model)
+            self.login_pages["vertex"].model_id()
             if self.send_screen.isChecked():
-                choice = self.accounts[screen].choice()
-                if screen != "gemini" and choice not in self.verified:
-                    raise ProviderError("API 연결에서 선택한 화면 모델에 시험 이미지를 먼저 보내세요.")
+                for name in filter(None, (screen, self.backup.currentData())):
+                    page = self.login_pages[name] if name in SERVICES else self.accounts[name]
+                    choice = page.choice()
+                    if name != "gemini" and choice not in self.verified:
+                        raise ProviderError("선택한 화면 모델과 예비 모델에 시험 이미지를 먼저 보내세요.")
             if self.send_audio.isChecked():
                 if speech == "demo":
                     raise ProviderError("음성 전송을 사용하려면 음성 인식 서비스를 선택하세요.")
-                page = self.accounts[speech]
-                ModelChoice(speech, (page.audio.text() if page.audio else page.model.currentText()).strip(),
-                            keys[speech])
+                if speech == "vertex":
+                    self.login_pages[speech].choice()
+                else:
+                    page = self.accounts[speech]
+                    ModelChoice(speech, (page.audio.text() if page.audio else page.model.currentText()).strip(),
+                                keys[speech])
             for name, page in self.accounts.items():
                 if sys.platform == "win32" and (page.erase.isChecked() or (
                         page.persist.isChecked() and page.new_key.text().strip())):
@@ -280,7 +332,12 @@ class PreferencesDialog(QDialog):
             self.error.setText(str(error))
             return
         self.keys = keys
-        self.verified = {choice for choice in self.verified if keys[choice.provider] == choice.key}
+        self.verified = {choice for choice in self.verified if isinstance(choice, LoginChoice)
+                         or keys[choice.provider] == choice.key}
+        for name, page in self.login_pages.items():
+            self.settings.setValue(name + "/pid", page.pid)
+            self.settings.setValue(name + "/model", page.model_id())
+        self.settings.setValue("screen/backup", self.backup.currentData())
         for name, page in self.accounts.items():
             self.settings.setValue(f"{name}/model", page.model.currentText().strip())
             page.new_key.clear()

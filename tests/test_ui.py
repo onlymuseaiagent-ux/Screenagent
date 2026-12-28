@@ -28,6 +28,7 @@ class ControlBarTests(TestCase):
             ))
         )
         self.enterContext(patch("screenagent.ui.read_key", return_value=""))
+        self.enterContext(patch("screenagent.ui.Accounts.profiles", return_value=[]))
         self.bar = ControlBar(self.app)
         self.addCleanup(self.bar.close)
         self.bar.show()

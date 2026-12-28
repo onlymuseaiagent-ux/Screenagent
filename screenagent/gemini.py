@@ -60,13 +60,7 @@ class Gemini:
                 "maxOutputTokens": max_tokens,
             },
         }, ensure_ascii=False).encode("utf-8")
-        request = Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent",
-            data=body,
-            headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
-            method="POST",
-        )
-        response = send("Gemini", request, self._cancel, self._open)
+        response = self._generate(body)
         try:
             candidate = response["candidates"][0]
             if candidate.get("finishReason", "STOP") != "STOP":
@@ -79,3 +73,12 @@ class Gemini:
             return result
         except (KeyError, ValueError, IndexError, TypeError, AttributeError):
             raise ProviderError("Gemini에서 완전한 결과를 받지 못했습니다.") from None
+
+    def _generate(self, body):
+        request = Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent",
+            data=body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
+            method="POST",
+        )
+        return send("Gemini", request, self._cancel, self._open)

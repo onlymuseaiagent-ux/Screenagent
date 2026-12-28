@@ -4,12 +4,14 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
-from .transport import ProviderError
+from .transport import ProviderError, LimitError
 
 
 class Jobs(QObject):
+    limited = Signal(str)
+
     def __init__(self, changed: Callable[[], None], parent: QObject) -> None:
         super().__init__(parent)
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="screenagent")
@@ -47,13 +49,15 @@ class Jobs(QObject):
         for future in tuple(self._jobs):
             if not future.done():
                 continue
-            _, cancel, complete = self._jobs.pop(future)
+            label, cancel, complete = self._jobs.pop(future)
             if cancel.is_set() or future.cancelled():
                 continue
             try:
                 result = future.result()
             except ProviderError as error:
                 complete(None, str(error))
+                if isinstance(error, LimitError):
+                    self.limited.emit(label)
             except Exception:
                 complete(None, "요청을 처리할 수 없습니다.")
             else:

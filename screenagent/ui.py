@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
 from .actions import Review, control_word
 from .runner import CommandRunner
 from .audio import Microphone
+from .login import Accounts, SERVICES
+from .cloud_models import LoginChoice
 from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice
 from .transport import ProviderError
 from .guide import Guidance
@@ -171,6 +173,8 @@ class ControlBar(QWidget):
         self._hold_recording = False
         self._hold_delay = QTimer(self, singleShot=True, interval=225)
         self._hold_delay.timeout.connect(self._begin_hold)
+        self.logins = Accounts()
+        self._temporary_provider = ""
         self.keys = {}
         self.verified: set[ModelChoice] = set()
         for provider, label in NAMES.items():
@@ -229,6 +233,10 @@ class ControlBar(QWidget):
         self.privacy = QLabel("데모 · 마이크 꺼짐 · 화면 수집 꺼짐 · 외부 전송 없음")
         self.privacy.setObjectName("privacy")
         layout.addWidget(self.privacy)
+        self.switch = self._button("", self._switch_provider)
+        self.switch.hide()
+        layout.addWidget(self.switch)
+        self.jobs.limited.connect(self._limit)
 
         self.dictation_button = self._button("받아쓰기 예시 시작", self._toggle_dictation)
         self.dictation_button.setObjectName("primary")
@@ -366,16 +374,23 @@ class ControlBar(QWidget):
         self.settings.sync()
         self._apply_shortcuts()
 
-    def _screen_model(self) -> ModelChoice:
-        name = self.settings.value("screen/provider", "gemini")
+    def _login_choice(self, name):
+        return LoginChoice(name, self.settings.value(name + "/model", ""),
+                           self.settings.value(name + "/pid", ""), self.logins)
+
+    def _screen_model(self) -> ModelChoice | LoginChoice:
+        name = self._temporary_provider or self.settings.value("screen/provider", "gemini")
         model = self.settings.value(f"{name}/model", DEFAULTS.get(name, ""))
-        choice = ModelChoice(name, model, self.keys.get(name, ""))
+        choice = (self._login_choice(name) if name in SERVICES
+                  else ModelChoice(name, model, self.keys.get(name, "")))
         if name != "gemini" and choice not in self.verified:
-            raise ProviderError("설정의 API 연결에서 화면 모델에 시험 이미지를 보내고 저장하세요.")
+            raise ProviderError("설정에서 화면 모델에 시험 이미지를 보내고 저장하세요.")
         return choice
 
-    def _speech_model(self) -> ModelChoice:
+    def _speech_model(self) -> ModelChoice | LoginChoice:
         name = self.settings.value("voice/provider", "demo")
+        if name == "vertex":
+            return self._login_choice(name)
         if name not in ("gemini", "openai"):
             raise ProviderError("설정에서 음성 인식 서비스를 선택하세요.")
         model = (self.settings.value("openai/audio", OPENAI_AUDIO) if name == "openai"
@@ -541,7 +556,30 @@ class ControlBar(QWidget):
         self.mic.cancel()
         self.jobs.cancel("audio")
 
+    def _limit(self, label):
+        if label not in ("guide", "screen", "plan", "reading") or not self.guide.active:
+            return
+        other = self.settings.value("screen/backup", "")
+        if self._temporary_provider or not other or other == self.settings.value("screen/provider", "gemini"):
+            return
+        self.switch.setText(f"한도 도달 · 이번 관찰부터 { {**NAMES, **SERVICES}.get(other, '')}에 화면 전송")
+        self.switch.show()
+
+    def _switch_provider(self):
+        other = self.settings.value("screen/backup", "")
+        if not self.guide.active or not other:
+            return
+        self._stop()
+        self._temporary_provider = other
+        self._toggle_screen()
+        if self.guide.active:
+            self._show_notice("예비 서비스로 전환했습니다. 진행 중이던 작업은 확인 후 다시 요청하세요.")
+        else:
+            self._temporary_provider = ""
+
     def _stop(self) -> None:
+        self.switch.hide()
+        self._temporary_provider = ""
         self.runner.end_session()
         self._cancel_capture()
         self.guide.stop()
@@ -651,6 +689,8 @@ class ControlBar(QWidget):
         return accepted
 
     def _screen_lost(self, message: str) -> None:
+        self.switch.hide()
+        self._temporary_provider = ""
         self.runner.end_session()
         self._cancel_capture()
         self.session.stop()
@@ -798,8 +838,9 @@ class ControlBar(QWidget):
         self.dictation_button.setEnabled(phase != Phase.WORKING)
         self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
-        screen_service = NAMES.get(self.settings.value("screen/provider", "gemini"), "")
-        speech_service = NAMES.get(self.settings.value("voice/provider", "demo"), "")
+        labels = {**NAMES, **SERVICES}
+        screen_service = labels.get(self._temporary_provider or self.settings.value("screen/provider", "gemini"), "")
+        speech_service = labels.get(self.settings.value("voice/provider", "demo"), "")
         sends = []
         if self.jobs.in_flight("audio"):
             sends.append(f"{speech_service} 음성" if self.jobs.active("audio") else "이전 음성")

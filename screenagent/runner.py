@@ -1,5 +1,6 @@
 """One execution at a time. All decisions and transitions run on the Qt thread."""
 
+from dataclasses import replace
 from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -278,7 +279,24 @@ class CommandRunner(QObject):
             self._ready_at = monotonic() + 0.45
             self.changed.emit()
 
-        self._cloud("plan", lambda client, image: plan(client, goal, history, image), receive)
+        display = self._screen.name()
+        desktop = self.desktop
+
+        def propose(cancel):
+            identity, controls = desktop.inspect_window(display, cancel)
+            client = choice.vision(cancel)
+            steps = plan(client, goal, history, image, controls=controls) if controls else plan(
+                client, goal, history, image)
+            if identity:
+                steps = [replace(step, window=identity) if step.kind in VISUAL and step.kind != Kind.SWITCH
+                         else step for step in steps]
+            return steps
+
+        if not self.settings.value("screen/send", False, type=bool):
+            raise ProviderError("설정에서 화면 전송을 켜세요.")
+        choice = self.choice()
+        image = self._snapshot().jpeg(1600)
+        self.jobs.start("plan", propose, receive)
 
     def _execute_next(self) -> None:
         step = self._steps[0]

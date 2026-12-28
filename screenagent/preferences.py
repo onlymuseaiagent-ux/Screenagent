@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from .jobs import Jobs
 from .login import SERVICES
-from .local_voice import LOCAL, LocalVoice
+from .local_voice import LOCAL, LocalVoice, default_voice
 from .account_page import LoginPage
 from .cloud_models import LoginChoice
 from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice, check_image, check_key, check_model, list_models
@@ -150,7 +150,7 @@ class PreferencesDialog(QDialog):
         self.provider.addItem("Gemini", "gemini")
         self.provider.addItem("OpenAI", "openai")
         self.provider.addItem("Gemini · Google Cloud", "vertex")
-        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", "ko-KR"))))
+        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", default_voice()))))
         self.send_audio = self._option("voice/send", "받아쓰기와 음성 명령 전송", False)
         self.auto_insert = self._option("voice/auto_insert", "입력란이 그대로면 자동 삽입", True)
         self.hold = self._option("voice/hold", "키를 누르는 동안 녹음", False)
@@ -184,6 +184,9 @@ class PreferencesDialog(QDialog):
             self.send_audio.setEnabled(not local and provider != "demo")
             if not self.send_audio.isEnabled():
                 self.send_audio.setChecked(False)
+            if provider in ("whisper-ko", "whisper-auto"):
+                note.setText("Whisper Tiny는 CPU에서 실행되며 음성을 보내지 않습니다. 파일이 없으면 Setup-Whisper.cmd로 설치하세요.")
+                return
             note.setText("로컬 인식은 음성 파일을 보내지 않습니다. 화면 AI를 켜면 명령문은 전송될 수 있습니다."
                          if local else "클라우드 인식은 발화마다 음성을 전송한 후 호출어를 확인합니다.")
 

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from .actions import Review, control_word, asks_for_position
 from .appearance import Level, STYLE, mic_icon
-from .local_voice import LocalVoice, LOCAL
+from .local_voice import LocalVoice, LOCAL, default_voice
 from .runner import CommandRunner
 from .audio import Microphone
 from .login import Accounts, SERVICES
@@ -410,10 +410,10 @@ class ControlBar(QWidget):
         return choice
 
     def _local_voice(self):
-        return self.settings.value("voice/provider", "ko-KR") in LOCAL
+        return self.settings.value("voice/provider", default_voice()) in LOCAL
 
     def _speech_model(self) -> ModelChoice | LoginChoice | LocalVoice:
-        name = self.settings.value("voice/provider", "ko-KR")
+        name = self.settings.value("voice/provider", default_voice())
         if name in LOCAL:
             return LocalVoice(name, self.settings.value("voice/binary", ""), self.settings.value("voice/model", ""))
         if name == "vertex":
@@ -457,7 +457,7 @@ class ControlBar(QWidget):
     def _toggle_dictation(self) -> None:
         if self.session.mode == Mode.AGENT:
             self._stop()
-        if self.settings.value("voice/provider", "ko-KR") == "demo":
+        if self.settings.value("voice/provider", default_voice()) == "demo":
             self.session.toggle_dictation()
         elif self.mic.active:
             self._finish_capture()
@@ -894,7 +894,7 @@ class ControlBar(QWidget):
         self.dictation_mode.setChecked(not agent)
         self.agent_controls.setVisible(agent)
         self.dictation_button.setVisible(not agent)
-        demo = self.settings.value("voice/provider", "ko-KR") == "demo"
+        demo = self.settings.value("voice/provider", default_voice()) == "demo"
         prefix = "받아쓰기 예시" if demo else "녹음"
         self.dictation_button.setText(
             f"{prefix} 종료" if phase == Phase.RECORDING else f"{prefix} 시작"
@@ -904,7 +904,7 @@ class ControlBar(QWidget):
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
         labels = {**NAMES, **SERVICES, **LOCAL}
         screen_service = labels.get(self._temporary_provider or self.settings.value("screen/provider", "gemini"), "")
-        speech_service = labels.get(self.settings.value("voice/provider", "ko-KR"), "")
+        speech_service = labels.get(self.settings.value("voice/provider", default_voice()), "")
         sends = []
         if self.jobs.in_flight("audio") and not self._local_voice():
             sends.append(f"{speech_service} 음성" if self.jobs.active("audio") else "이전 음성")

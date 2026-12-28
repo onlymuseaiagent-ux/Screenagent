@@ -15,7 +15,7 @@ from .audio import Microphone
 from .desktop import WindowsDesktop, input_stamp
 from .guide import Guidance, Mark
 from .jobs import Jobs
-from .local_voice import LocalVoice
+from .local_voice import LocalVoice, default_voice
 from .appearance import STYLE
 from .screen_view import GuideOverlay, SystemVoice, capture
 from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP
@@ -58,7 +58,7 @@ class Diagnostics(QWidget):
             ("기본 단축키 등록 · 입력 감지", self._keys),
             ("새 메모장에 시험 문장 쓰기", lambda: self._desktop(Kind.NOTE)),
             ("새 계산기에서 123 × 45", lambda: self._desktop(Kind.CALCULATE)),
-            ("Windows 한국어 인식 · 3초", lambda: self._record("ko-KR")),
+            ("기본 한국어 인식 · 3초", lambda: self._record(default_voice())),
             ("Windows 영어 인식 · 3초", lambda: self._record("en-US")),
         )):
             button = QPushButton(title)

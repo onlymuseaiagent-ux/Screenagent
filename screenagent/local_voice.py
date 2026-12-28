@@ -10,8 +10,15 @@ from time import monotonic
 
 from .providers import Transcript
 from .transport import ProviderError
+from .whisper_setup import ROOT, MODEL, ready
 
-LOCAL = {"ko-KR": "Windows 한국어", "en-US": "Windows 영어", "whisper": "whisper.cpp 한영 자동"}
+BUNDLED = {"whisper-ko": "ko", "whisper-auto": "auto"}
+LOCAL = {"whisper-ko": "Whisper Tiny · 한국어", "whisper-auto": "Whisper Tiny · 언어 자동 감지",
+         "ko-KR": "Windows 한국어", "en-US": "Windows 영어", "whisper": "직접 지정한 whisper.cpp"}
+
+
+def default_voice():
+    return "whisper-ko" if sys.platform == "win32" and ready() else "ko-KR"
 
 _SPEECH = r"""
 $ErrorActionPreference = 'Stop'
@@ -47,6 +54,9 @@ class LocalVoice:
     def __post_init__(self):
         if self.provider not in LOCAL:
             raise ProviderError("로컬 음성 인식 언어를 선택하세요.")
+        if self.provider in BUNDLED:
+            if not ready():
+                raise ProviderError("Whisper Tiny 파일이 없습니다. Setup-Whisper.cmd로 설치하세요.")
         if self.provider == "whisper":
             binary, model = Path(self.executable), Path(self.model)
             if (binary.name.lower() != "whisper-cli.exe" or not binary.is_absolute() or not binary.is_file()
@@ -56,7 +66,12 @@ class LocalVoice:
     def transcribe(self, clip, cancel):
         if sys.platform != "win32" or clip.media_type != "audio/wav":
             raise ProviderError("이 음성 인식기는 Windows에서 WAV 음성을 사용합니다.")
-        if self.provider == "whisper":
+        if self.provider in BUNDLED:
+            args = [str(ROOT / "whisper-cli.exe"), "-m", str(ROOT / MODEL),
+                    "-l", BUNDLED[self.provider], "-t", str(min(2, os.cpu_count() or 1)),
+                    "-ng", "-nf", "-bo", "1", "-bs", "1", "-nt", "-np", "-f", "-"]
+            audio = _mono16(clip.data)
+        elif self.provider == "whisper":
             args = [self.executable, "-m", self.model, "-l", "auto", "-nt", "-np", "-f", "-"]
             audio = _mono16(clip.data)
         else:
@@ -66,8 +81,12 @@ class LocalVoice:
             audio = clip.data
         if cancel.is_set():
             raise ProviderError("음성 인식이 취소되었습니다.")
-        with subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            worker = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            raise ProviderError("음성 인식기를 시작하지 못했습니다. Windows용 파일과 실행 환경을 확인하세요.") from None
+        with worker as proc:
             deadline = monotonic() + 75
             try:
                 while not cancel.is_set() and monotonic() < deadline:
@@ -82,13 +101,17 @@ class LocalVoice:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate()
-        if proc.returncode == 12 and self.provider != "whisper":
+        if proc.returncode & 0xffffffff == 0xc0000135:
+            raise ProviderError("Whisper를 실행할 DLL이 없습니다. Microsoft Visual C++ x64 런타임을 확인하세요.")
+        if proc.returncode & 0xffffffff == 0xc000001d:
+            raise ProviderError("이 PC에서 Whisper 배포본의 CPU 명령을 실행할 수 없습니다. 음성 설정에서 인식기를 바꾸세요.")
+        if proc.returncode == 12 and self.provider in ("ko-KR", "en-US"):
             raise ProviderError(f"{LOCAL[self.provider]} 받아쓰기 엔진이 없습니다. 설정에서 Gemini 또는 whisper.cpp를 선택하세요.")
         if proc.returncode == 13:
             raise ProviderError("잘 들리지 않았어요. 다시 말씀해 주세요.")
         if proc.returncode:
             raise ProviderError("로컬 음성 인식 실패 · 언어와 모델을 확인하세요.")
-        raw = " ".join(result.decode("utf-8-sig").split())
+        raw = " ".join(result.decode("utf-8-sig", errors="replace").split())
         if raw in ("[BLANK_AUDIO]", "[Silence]", "(silence)"):
             raw = ""
         clean = re.sub(r"(?i)(?<!\w)(음+|어+|um+|uh+)[,，]?\s+", "", raw).strip()

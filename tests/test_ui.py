@@ -570,3 +570,16 @@ class ControlBarTests(TestCase):
             ask.assert_called_once()
             start.assert_not_called()
             self.assertEqual(self.bar.intent.currentData(), "execute")
+
+
+    def test_model_uses_observed_control_name_and_keeps_window_binding(self):
+        from unittest.mock import Mock
+        from screenagent.actions import Kind, Step
+
+        planner, driver = self._execution_mode([Step(Kind.SELECT, "개인 설정")])
+        context = {"title": "Windows 설정", "controls": [{"role": "ListItem", "name": "개인 설정"}]}
+        driver.inspect_window = Mock(return_value=((5, 10, "Windows 설정"), context))
+        self._wait_for(lambda: driver.perform.called)
+        invoked = driver.perform.call_args.args[0]
+        self.assertEqual(invoked.window, (5, 10, "Windows 설정"))
+        self.assertEqual(planner.call_args.kwargs["controls"], context)

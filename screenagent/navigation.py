@@ -29,6 +29,38 @@ function Wait-Permission {
 Confirm-Window
 $scope = [System.Windows.Automation.TreeScope]::Descendants
 $condition = [System.Windows.Automation.PropertyCondition]
+if ($q.mode -eq 'inspect') {
+    $result = @()
+    $roles = @{
+        Button = [System.Windows.Automation.ControlType]::Button
+        TabItem = [System.Windows.Automation.ControlType]::TabItem
+        ListItem = [System.Windows.Automation.ControlType]::ListItem
+        TreeItem = [System.Windows.Automation.ControlType]::TreeItem
+        MenuItem = [System.Windows.Automation.ControlType]::MenuItem
+        ComboBox = [System.Windows.Automation.ControlType]::ComboBox
+        Edit = [System.Windows.Automation.ControlType]::Edit
+    }
+    foreach ($role in @('TabItem','MenuItem','Button','TreeItem','ListItem','ComboBox','Edit')) {
+        $cond = $condition::new($ui::ControlTypeProperty, $roles[$role])
+        $count = 0
+        foreach ($item in $window.FindAll($scope, $cond)) {
+            try {
+                $c = $item.Current
+                if ($c.IsOffscreen -or $c.IsPassword -or -not $c.IsEnabled -or
+                    $c.Name.Length -eq 0 -or $c.Name.Length -gt 100) { continue }
+                $r = $c.BoundingRectangle
+                if ($r.Width -le 0 -or $r.Height -le 0) { continue }
+                $center = [System.Drawing.Point]::new([int]($r.Left + $r.Width/2),[int]($r.Top + $r.Height/2))
+                if ([System.Windows.Forms.Screen]::FromPoint($center).DeviceName -ne $q.display) { continue }
+                $result += @{role = $role; name = $c.Name}
+                if (++$count -ge 7) { break }
+            } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
+        }
+    }
+    Confirm-Window
+    [Console]::WriteLine((ConvertTo-Json -InputObject $result -Compress))
+    exit 0
+}
 if ($q.mode -eq 'switch_window') {
     Wait-Permission
     $window.SetFocus()
@@ -67,6 +99,7 @@ if ($q.mode -eq 'scroll') {
 $match = $condition::new($ui::NameProperty, $q.value)
 $types = @{
   'select_tab' = @('ControlType.TabItem')
+  'select_item' = @('ControlType.ListItem','ControlType.TreeItem')
   'expand' = @('ControlType.MenuItem','ControlType.TreeItem','ControlType.ComboBox')
   'press_button' = @('ControlType.Button')
   'fill_empty' = @('ControlType.Edit')
@@ -99,7 +132,7 @@ if ($q.probe) {
 }
 Wait-Permission
 if ((Get-Identity) -cne $identity) { exit 9 }
-if ($q.mode -eq 'select_tab') {
+if ($q.mode -in @('select_tab','select_item')) {
     $tab = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
     $tab.Select()
     Start-Sleep -Milliseconds 180
@@ -150,6 +183,10 @@ def target(desktop, step, display):
         label, _, literal = step.value.partition("\n")
         candidates[0].update(value=label, literal=literal)
     return candidates[0]
+
+
+def window_key(request):
+    return request["hwnd"], request["owner"], request["title"]
 
 
 def button_review(request, identity):

@@ -14,7 +14,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from time import monotonic
 
-from .navigation import NAVIGATE, button_review, target
+from .navigation import NAVIGATE, button_review, target, window_key
 from .actions import VISUAL, Kind, Review, Step, calculation, validate_address
 from .transport import ProviderError
 from .windows_data import FocusedEditor
@@ -119,7 +119,8 @@ if (-not (Test-Display $target)) { exit 5 }
 """
 
 
-def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_UIA) -> str:
+def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_UIA,
+             timeout=20) -> str:
     _check(cancel)
     shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     with subprocess.Popen(
@@ -137,14 +138,14 @@ def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_
         reader = Thread(target=read_output, daemon=True)
         reader.start()
         result = ""
-        deadline = monotonic() + 20
+        deadline = monotonic() + timeout
         try:
             process.stdin.write((json.dumps(request) + "\n").encode("ascii"))
             process.stdin.flush()
             while True:
                 _check(cancel)
                 if paused.is_set():
-                    deadline = monotonic() + 20
+                    deadline = monotonic() + timeout
                     cancel.wait(0.05)
                     continue
                 if monotonic() >= deadline:
@@ -157,7 +158,7 @@ def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_
                     break
                 if line == "ready":
                     while paused.is_set() and not cancel.wait(0.05):
-                        deadline = monotonic() + 20
+                        deadline = monotonic() + timeout
                     _check(cancel)
                     process.stdin.write(b"next\n")
                     process.stdin.flush()
@@ -326,15 +327,36 @@ class WindowsDesktop:
         self.note = Note(note.window, note.field, note.pid, expected, None if undo else note.text)
         return "마지막 메모 입력을 되돌렸습니다." if undo else "메모장에 추가한 내용을 확인했습니다."
 
+    def inspect_window(self, display, cancel):
+        if sys.platform != "win32":
+            return None, None
+        try:
+            request = target(self, Step(Kind.READ), display)
+        except ProviderError:
+            return None, None
+        try:
+            data = _run_uia(self._system, dict(request, mode="inspect"), cancel,
+                            self.paused, NAVIGATE, timeout=4)
+            rows = json.loads(data)
+        except (ProviderError, OSError, ValueError):
+            rows = []
+        return window_key(request), {"title": request["title"], "controls": rows}
+
+    def _navigation_target(self, step, display):
+        request = target(self, step, display)
+        if step.window is not None and step.window != window_key(request):
+            raise ProviderError("계획을 세운 뒤 대상 창이 바뀌었습니다. 화면을 확인하고 다시 요청하세요.")
+        return request
+
     def prepare_button(self, step, display, cancel):
         if sys.platform != "win32" or step.kind not in (Kind.PRESS, Kind.FILL):
             raise ProviderError("Windows에서만 버튼을 확인할 수 있습니다.")
-        request = target(self, step, display)
+        request = self._navigation_target(step, display)
         key = _run_uia(self._system, dict(request, probe=True), cancel, self.paused, NAVIGATE)
         return button_review(request, key)
 
     def _navigate(self, step, display, cancel, approved):
-        request = target(self, step, display)
+        request = self._navigation_target(step, display)
         if step.kind in (Kind.PRESS, Kind.FILL):
             if not approved or not approved.binding:
                 raise ProviderError("화면을 조작하려면 먼저 승인하세요.")
@@ -344,7 +366,7 @@ class WindowsDesktop:
             request["identity"] = key
         self._before_action(cancel)
         outcome = _run_uia(self._system, request, cancel, self.paused, NAVIGATE)
-        expected = {Kind.SWITCH: "focused", Kind.TAB: "selected", Kind.EXPAND: "expanded",
+        expected = {Kind.SWITCH: "focused", Kind.TAB: "selected", Kind.SELECT: "selected", Kind.EXPAND: "expanded",
                     Kind.SCROLL: "scrolled", Kind.PRESS: "invoked", Kind.FILL: "filled"}
         if outcome != expected[step.kind] or (
                 step.kind == Kind.SWITCH and self._api.GetForegroundWindow() != request["hwnd"]):

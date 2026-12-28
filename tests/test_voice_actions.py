@@ -61,3 +61,13 @@ class VoiceActions(TestCase):
         self.assertEqual(local_steps("거기에 내일 회의라고 적어 줘"), [Step(Kind.APPEND, "내일 회의")])
         self.assertEqual(local_steps("메모장 열고 안녕하세요라고 적어 줘"),
                          [Step(Kind.NOTE), Step(Kind.APPEND, "안녕하세요")])
+
+
+    @patch("screenagent.desktop._run_uia")
+    @patch("screenagent.desktop.target", return_value={"hwnd": 17, "owner": 23, "title": "바뀐 창"})
+    def test_old_window_binding_stops_navigation(self, target, run):
+        driver = WindowsDesktop()
+        step = Step(Kind.SELECT, "문서", window=(17, 23, "이전 창"))
+        with self.assertRaisesRegex(ProviderError, "바뀌었습니다"):
+            driver._navigate(step, "DISPLAY1", Event(), None)
+        run.assert_not_called()

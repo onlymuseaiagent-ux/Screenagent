@@ -13,13 +13,13 @@ from PySide6.QtWidgets import QWidget
 from .guide import Guidance, Mark
 
 
-def exclude_from_capture(window: QWidget) -> bool:
+def exclude_from_capture(window: QWidget, exclude: bool = True) -> bool:
     if sys.platform != "win32":
         return False
     api = C.WinDLL("user32", use_last_error=True)
     api.SetWindowDisplayAffinity.argtypes = [W.HWND, W.DWORD]
     api.SetWindowDisplayAffinity.restype = W.BOOL
-    return bool(api.SetWindowDisplayAffinity(int(window.winId()), 0x11))
+    return bool(api.SetWindowDisplayAffinity(int(window.winId()), 0x11 if exclude else 0))
 
 
 class WindowAnchor:
@@ -48,6 +48,11 @@ class CapturedScreen:
     fingerprint: bytes
     geometry: tuple[int, int, int, int]
 
+    def patch(self, mark: Mark) -> bytes:
+        x, y, width, height = mark.rect(self.image.width(), self.image.height())
+        region = self.image.copy(int(x), int(y), max(1, int(width)), max(1, int(height)))
+        return _fingerprint(region)
+
     def jpeg(self, size: int = 1440) -> bytes:
         image = self.image
         if max(image.width(), image.height()) > size:
@@ -60,13 +65,16 @@ class CapturedScreen:
         return bytes(data)
 
 
+def _fingerprint(image: QImage) -> bytes:
+    tiny = image.scaled(20, 12).convertToFormat(QImage.Format.Format_Grayscale8)
+    return bytes(value >> 4 for value in tiny.constBits())
+
+
 def capture(screen: QScreen) -> CapturedScreen:
     image = screen.grabWindow(0).toImage()
     if image.isNull():
         raise RuntimeError("선택한 화면을 캡처할 수 없습니다.")
-    tiny = image.scaled(20, 12).convertToFormat(QImage.Format.Format_Grayscale8)
-    fingerprint = bytes(value >> 4 for value in tiny.constBits())
-    return CapturedScreen(image, fingerprint, screen.geometry().getRect())
+    return CapturedScreen(image, _fingerprint(image), screen.geometry().getRect())
 
 
 def _callout_position(screen: QRectF, target: QRectF, width: float, height: float) -> QRectF:
@@ -98,6 +106,7 @@ class GuideOverlay(QWidget):
         self.caption = ""
         self.excluded = False
         self._timer = QTimer(self, interval=30000, singleShot=True)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self.clear)
 
     def show_guidance(self, screen: QScreen, guidance: Guidance) -> None:

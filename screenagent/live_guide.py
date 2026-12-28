@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from time import monotonic
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .gemini import DEFAULT_MODEL, Gemini
 from .guide import GeminiGuide, Guidance, ObservationRate, scene_changed
@@ -11,11 +11,14 @@ from .screen_view import GuideOverlay, SystemVoice, WindowAnchor, capture, exclu
 
 
 class LiveGuide(QObject):
+    lost = Signal(str)
+
     def __init__(self, parent, app, settings, jobs, key: Callable[[], str],
                  changed: Callable[[], None], notice: Callable[[str], None]) -> None:
         super().__init__(parent)
         self.parent_bar = parent
         self.app = app
+        app.screenRemoved.connect(self._screen_removed)
         self.settings = settings
         self.jobs = jobs
         self.key = key
@@ -32,6 +35,7 @@ class LiveGuide(QObject):
         self._anchor = ()
         self._geometry = None
         self._presented_fingerprint = b""
+        self._patch = b""
         self._goal_busy = False
         self._paused = False
         self.context = ""
@@ -61,12 +65,14 @@ class LiveGuide(QObject):
         self._rate = ObservationRate()
         self._paused = False
         self.context = self.error = ""
-        exclude_from_capture(self.parent_bar)
+        exclude_from_capture(self.parent_bar, True)
         self._timer.start(500)
         self.changed()
 
     def stop(self) -> None:
         self._timer.stop()
+        if self.active:
+            exclude_from_capture(self.parent_bar, False)
         self.jobs.cancel("guide", "screen")
         self.clear_annotation()
         self.screen = None
@@ -80,6 +86,7 @@ class LiveGuide(QObject):
         self.voice.stop()
         self._anchor = ()
         self._presented_fingerprint = b""
+        self._patch = b""
 
     def pause(self) -> None:
         self._paused = True
@@ -133,13 +140,17 @@ class LiveGuide(QObject):
             except RuntimeError as problem:
                 complete(None, str(problem))
                 return
-            if scene_changed(frame.fingerprint, latest.fingerprint):
+            mark = result.mark if result else None
+            if (scene_changed(frame.fingerprint, latest.fingerprint)
+                    or (mark and scene_changed(frame.patch(mark), latest.patch(mark)))):
                 complete(None, "안내를 요청한 화면의 내용이 달라졌습니다. 다시 요청하세요.")
                 return
             if complete(result, error) and result is not None:
                 self._anchor = foreground
                 self._presented_fingerprint = latest.fingerprint
+                self._patch = latest.patch(mark) if mark else b''
                 self.overlay.show_guidance(origin, result)
+                self.changed()
                 if self.settings.value("screen/voice", True, type=bool):
                     try:
                         spoken = self.voice.speak(result.caption)
@@ -167,14 +178,16 @@ class LiveGuide(QObject):
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
         if not self.capturing:
-            self.changed()
             return
         try:
             frame = capture(self.screen)
         except RuntimeError:
             self._lost_screen("선택한 화면을 확인하지 못해 관찰을 중지했습니다.")
             return
-        if self.overlay.isVisible() and scene_changed(self._presented_fingerprint, frame.fingerprint):
+        if self.overlay.mark and (
+            scene_changed(self._presented_fingerprint, frame.fingerprint)
+            or scene_changed(self._patch, frame.patch(self.overlay.mark))
+        ):
             self.clear_annotation()
         if (self._goal_busy or not self.settings.value("screen/send", False, type=bool)
                 or self.jobs.active("screen") or self.jobs.active("guide")
@@ -207,4 +220,8 @@ class LiveGuide(QObject):
 
     def _lost_screen(self, message: str = "선택한 모니터가 연결 해제되어 관찰을 중지했습니다.") -> None:
         self.stop()
-        self.notice(message)
+        self.lost.emit(message)
+
+    def _screen_removed(self, screen) -> None:
+        if self.screen is screen:
+            self._lost_screen()

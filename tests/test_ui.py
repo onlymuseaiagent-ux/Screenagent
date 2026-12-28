@@ -157,3 +157,51 @@ class ControlBarTests(TestCase):
         self.bar._voice_samples(voiced * 3, 16000, 1)
         self.assertFalse(overlay.isVisible())
         self.assertFalse(self.bar.jobs.active("audio"))
+
+    def test_unplug_during_voice_request_cancels_audio_and_session(self):
+        from screenagent.session import Phase
+
+        self.bar.agent_mode.click()
+        self.bar.guide.screen = self.app.primaryScreen()
+        self.bar.session.start_agent("저장 위치")
+        self.bar._voice_goal = True
+        self.bar.guide._screen_removed(self.app.primaryScreen())
+        self.assertFalse(self.bar._voice_goal)
+        self.assertFalse(self.bar.guide.active)
+        self.assertEqual(self.bar.session.phase, Phase.IDLE)
+        self.assertIn("연결 해제", self.bar.feedback.text())
+
+    def test_cancelled_guide_can_be_replaced_immediately(self):
+        from threading import Event
+        from PySide6.QtTest import QTest
+
+        release = Event()
+        replies = []
+        jobs = self.bar.jobs
+        try:
+            jobs.start("guide", lambda cancel: release.wait(2), lambda *_: replies.append("old"))
+            jobs.cancel("guide")
+            self.assertFalse(jobs.active("guide"))
+            self.assertTrue(jobs.start("guide", lambda cancel: "new", lambda r, e: replies.append(r)))
+        finally:
+            release.set()
+        for _ in range(30):
+            QTest.qWait(20)
+            if replies:
+                break
+        self.assertEqual(replies, ["new"])
+
+    def test_small_target_disappearing_invalidates_overlay(self):
+        from PySide6.QtGui import QImage
+        from screenagent.guide import Mark, scene_changed
+        from screenagent.screen_view import CapturedScreen
+
+        image = QImage(1000, 500, QImage.Format.Format_RGB32)
+        image.fill(0xffffffff)
+        mark = Mark(100, 100, 140, 120)
+        frame = CapturedScreen(image, b"", (0, 0, 1000, 500))
+        before = frame.patch(mark)
+        for x in range(100, 120):
+            for y in range(50, 70):
+                image.setPixel(x, y, 0xff000000)
+        self.assertTrue(scene_changed(before, frame.patch(mark)))

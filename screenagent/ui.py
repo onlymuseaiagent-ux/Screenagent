@@ -177,6 +177,7 @@ class ControlBar(QWidget):
         self.session.feedback = key_status
         self.guide = LiveGuide(self, app, self.settings, self.jobs, lambda: self.gemini_key,
                                self._render, self._show_notice)
+        self.guide.lost.connect(self._screen_lost)
         self.dictation_key = load_shortcut(self.settings, "dictation", DEFAULT_DICTATION)
         self.stop_key = load_shortcut(self.settings, "stop", DEFAULT_STOP)
         try:
@@ -309,6 +310,8 @@ class ControlBar(QWidget):
         self._hold_delay.stop()
         if self._hold_recording:
             self._end_hold()
+        if self.guide.active:
+            self._stop()
         dialog = ShortcutDialog(self, self.dictation_key, self.stop_key)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -362,12 +365,16 @@ class ControlBar(QWidget):
         return self.dictation_key.label
 
     def _dictation_hotkey(self) -> None:
+        if self.app.activeModalWidget() is not None:
+            return
         if self._insertion_armed:
             self._try_armed_insertion()
         else:
             self._toggle_dictation()
 
     def _begin_hold(self) -> None:
+        if self.app.activeModalWidget() is not None:
+            return
         if self._insertion_armed:
             self._try_armed_insertion()
             return
@@ -506,6 +513,12 @@ class ControlBar(QWidget):
         self._render()
         return accepted
 
+    def _screen_lost(self, message: str) -> None:
+        self._cancel_capture()
+        self.session.stop()
+        self.session.feedback = message
+        self._render()
+
     def _show_notice(self, message: str) -> None:
         if not self.guide.active:
             self._stop_listener()
@@ -635,9 +648,9 @@ class ControlBar(QWidget):
         self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
         sends = []
-        if self.jobs.active("audio"):
+        if self.jobs.in_flight("audio"):
             sends.append("Gemini 음성")
-        if self.jobs.active("guide") or self.jobs.active("screen"):
+        if self.jobs.in_flight("guide", "screen"):
             sends.append("Gemini 화면")
         sending = " · ".join(sends) + " 전송 요청 중" if sends else "외부 전송 없음"
         screen_status = "화면 관찰 중" if self.guide.capturing else (

@@ -19,7 +19,13 @@ class Jobs(QObject):
         self._timer.timeout.connect(self._poll)
 
     def active(self, kind: str) -> bool:
-        return any(label == kind for label, _, _ in self._jobs.values())
+        return any(label == kind and not cancel.is_set()
+                   for label, cancel, _ in self._jobs.values())
+
+    def in_flight(self, *labels: str) -> bool:
+        # An already sent HTTP request can outlive cancellation.
+        return any(label in labels and not future.done()
+                   for future, (label, _, _) in self._jobs.items())
 
     def start(self, label: str, work: Callable, complete: Callable) -> bool:
         if self.active(label):

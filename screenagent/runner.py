@@ -5,7 +5,7 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .actions import VISUAL, local_steps, Kind, Review, Step, Takeover, plan, read_screen
+from .actions import FullScreenNeeded, VISUAL, local_steps, Kind, Review, Step, Takeover, plan, read_screen
 from .desktop import WindowsDesktop, input_stamp
 from .direct_actions import DirectAction, RISK
 from .flashpath import match_command
@@ -49,6 +49,7 @@ class CommandRunner(QObject):
         self._outcome = None
         self._direct_only = False
         self._pending = False
+        self._dispatched = set()
         self._tick = QTimer(self, interval=80)
         self._tick.timeout.connect(self.advance)
         self._ready_at = 0.0
@@ -139,6 +140,7 @@ class CommandRunner(QObject):
 
     def stop(self) -> None:
         self._generation += 1
+        self._dispatched.clear()
         self._tick.stop()
         self.jobs.cancel("plan", "desktop", "reading", "probe")
         self.desktop.paused.clear()
@@ -330,6 +332,8 @@ class CommandRunner(QObject):
                     operation = steps[0].direct
                     native = WindowsInput(self.desktop)
                     bound = native.target(operation, display, size)
+                    if steps[0].window and steps[0].window != (bound.window, bound.process, bound.title):
+                        raise ProviderError("잘라 보낸 화면의 대상 창이 바뀌었습니다.")
                     self._direct_snapshot = (native, frame, bound, focus, captured_at)
                 except (RuntimeError, OSError) as error:
                     self._finish(str(error))
@@ -349,7 +353,21 @@ class CommandRunner(QObject):
             flags = {"direct": direct_allowed, "outcome": outcome, "direct_only": only} if direct_allowed else {}
             if controls:
                 flags["controls"] = controls
-            steps = plan(client, goal, history, image, **flags)
+            if region:
+                try:
+                    steps = plan(client, goal, history, image, cropped=True, **flags)
+                except FullScreenNeeded:
+                    steps = plan(client, goal, history, frame.jpeg(1600), **flags)
+                else:
+                    left, top, width, height = region
+                    steps = [
+                        replace(step, window=region_window, direct=replace(step.direct,
+                            x=(left * 1000 + step.direct.x * width) // size[0],
+                            y=(top * 1000 + step.direct.y * height) // size[1]))
+                        if step.direct else step for step in steps
+                    ]
+            else:
+                steps = plan(client, goal, history, image, **flags)
             if identity:
                 steps = [replace(step, window=identity) if step.kind in VISUAL and step.kind != Kind.SWITCH
                          else step for step in steps]
@@ -360,11 +378,19 @@ class CommandRunner(QObject):
         choice = self.choice()
         frame = self._snapshot()
         size = frame.image.width(), frame.image.height()
-        image = frame.jpeg(1600)
         captured_at = monotonic()
         focus = None
-        if direct_allowed and self.desktop._editor._api is not None:
-            focus = WindowsInput(desktop).focus()
+        region = None
+        region_window = None
+        if self.desktop._editor._api is not None:
+            native = WindowsInput(desktop)
+            focus = native.focus()
+            if not only:
+                region = native.window_region(display, focus, size)
+                if region:
+                    hwnd = focus[0]
+                    region_window = (hwnd, desktop._pid(hwnd), desktop.title(hwnd))
+        image = frame.jpeg(1280 if region else 1600, region=region) if region else frame.jpeg(1600)
         self.jobs.start("plan", propose, receive)
 
     def _execute_next(self) -> None:
@@ -438,7 +464,30 @@ class CommandRunner(QObject):
             return
         name = self._screen.name()
         desktop = self.desktop
-        self.jobs.start("desktop", lambda cancel: desktop.perform(step, name, cancel, approved), receive)
+        identity = step.window
+        if not identity and step.kind in VISUAL - {Kind.SWITCH}:
+            identity = (name,)
+        self._dispatch(step, identity, lambda cancel: desktop.perform(step, name, cancel, approved), receive)
+
+    def _dispatch(self, step, identity, work, complete):
+        """Serialize mutations and remember issued operations, including uncertain ones."""
+        if self.jobs.active("desktop") or self.jobs.in_flight("desktop"):
+            return
+        if step.direct:
+            action = step.direct
+            key_target = identity[:3] if step.kind == Kind.TYPE else identity
+            key = (step.kind, key_target, action.argument)
+        else:
+            key = (step.kind, identity, step.value)
+        # Scrolling is intentionally repeatable, under the existing per-goal step limit.
+        tracked = step.kind not in (Kind.SCROLL, Kind.MOUSE_SCROLL)
+        # Reusing the same text in distinct, newly opened notes is legitimate.
+        if step.kind == Kind.APPEND and self.desktop.note is not None:
+            key = (step.kind, self.desktop.note.window, self.desktop.note.text, step.value)
+        if tracked and key in self._dispatched:
+            raise ProviderError("이 작업에서 이미 시도한 입력입니다. 결과를 확인하고 다시 요청하세요.")
+        if self.jobs.start("desktop", work, complete) and tracked:
+            self._dispatched.add(key)
 
 
     def _start_flash(self, command):
@@ -513,34 +562,57 @@ class CommandRunner(QObject):
         before = latest.jpeg(640) if self._flash else None
 
         def execute(cancel):
+            prior = native.edit_value(current, focus) if step.kind == Kind.TYPE else None
             native.perform(step.kind, operation, current, focus, risk, cancel)
-            return input_stamp()
+            stamp = input_stamp()
+            verified = False
+            if prior is not None:
+                text, start, end = prior
+                expected = text[:start * 2] + operation.argument.encode("utf-16-le") + text[end * 2:]
+                for _ in range(8):
+                    if cancel.is_set():
+                        break
+                    after = native.edit_value(current, focus)
+                    if after is not None and after[0] == expected:
+                        verified = True
+                        break
+                    if cancel.wait(0.035):
+                        break
+            return stamp, verified
 
-        def receive(stamp, error):
+        def receive(result, error):
             if generation != self._generation:
                 return
             if error:
                 self._finish(error)
                 return
+            stamp, verified = result
             if stamp is not None:
                 self._takeover.last = stamp
             if before is not None:
                 self.history.append(f"FlashPath · {operation.target}")
                 self._steps.clear()
                 self._direct_snapshot = None
+                if verified:
+                    self.history[-1] += " · Windows에서 입력값을 확인했습니다."
+                    self._finish(self.history[-1])
+                    return
                 self._flash_before = before
                 self._pending = True
-                self._ready_at = monotonic() + 0.25
+                self._ready_at = monotonic() + 0.18
                 self.changed.emit()
                 return
-            self.history.append(f"{step.label} · {operation.target} (화면 확인 대기)")
-            self._outcome = {"action": step.kind.value, "target": operation.target,
-                             "expected": operation.expected, "input": operation.argument}
+            status = "Windows 입력값 확인" if verified else "화면 확인 대기"
+            self.history.append(f"{step.label} · {operation.target} ({status})")
+            self._outcome = None if verified else {"action": step.kind.value, "target": operation.target,
+                                                  "expected": operation.expected}
+            self._ready_at = monotonic() if verified else monotonic() + 0.65
             self._steps.clear()
             self._direct_snapshot = None
             self._plan_needed = self._pending = True
-            self._ready_at = monotonic() + 0.65
-            self.progress = "새 화면에서 실행 결과를 확인하는 중입니다."
+            self.progress = ("Windows에서 입력값을 확인했습니다." if verified else
+                             "새 화면에서 실행 결과를 확인하는 중입니다.")
             self.changed.emit()
 
-        self.jobs.start("desktop", execute, receive)
+        self._dispatch(step, (current.window, current.process, current.child, current.x, current.y),
+                       execute, receive)

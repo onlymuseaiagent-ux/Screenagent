@@ -53,8 +53,8 @@ class CapturedScreen:
         region = self.image.copy(int(x), int(y), max(1, int(width)), max(1, int(height)))
         return _fingerprint(region)
 
-    def jpeg(self, size: int = 1440) -> bytes:
-        image = self.image
+    def jpeg(self, size: int = 1440, region=None) -> bytes:
+        image = self.image.copy(*region) if region else self.image
         if max(image.width(), image.height()) > size:
             image = image.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
                                  Qt.TransformationMode.SmoothTransformation)
@@ -186,6 +186,7 @@ class SystemVoice:
     def __init__(self, parent: QWidget) -> None:
         self.parent = parent
         self._voice = None
+        self._locales = {}
 
     def speak(self, text: str) -> bool:
         from PySide6.QtTextToSpeech import QTextToSpeech
@@ -198,12 +199,14 @@ class SystemVoice:
             self._voice = QTextToSpeech(engine, self.parent)
         voice = self._voice
         lang = QLocale.Language.Korean if any("\uac00" <= char <= "\ud7a3" for char in text) else QLocale.Language.English
-        for locale in voice.availableLocales():
-            if locale.language() == lang:
-                voice.setLocale(locale)
-                break
-        else:
-            return False
+        locale = self._locales.get(lang)
+        if locale is None:
+            locale = next((item for item in voice.availableLocales() if item.language() == lang), None)
+            if locale is None:
+                return False
+            self._locales[lang] = locale
+        if voice.locale() != locale:
+            voice.setLocale(locale)
         if not voice.availableVoices():
             return False
         voice.say(text)

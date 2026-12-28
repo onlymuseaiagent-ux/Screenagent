@@ -187,6 +187,44 @@ class WindowsInput:
         return [Input(1, InputData(keyboard=KeyInput(0, values[i] | values[i + 1] << 8, flags, 0, 0)))
                 for i in range(0, len(values), 2) for flags in (4, 6)]
 
+    def edit_value(self, target, focus):
+        """Read only an identified, writable native text field for local verification."""
+        if not focus or focus != self.focus() or focus != (target.window, target.child):
+            return None
+        field = target.child
+        if self.flash_role("keyboard_text", target) != "field":
+            return None
+        editor = self.desktop._editor
+        length = editor._send(field, 0x000E)
+        if length is None or length > 4096:
+            return None
+        text = C.create_unicode_buffer(length + 1)
+        if editor._send(field, 0x000D, len(text), C.addressof(text)) != length:
+            return None
+        start, end = W.DWORD(), W.DWORD()
+        if editor._send(field, 0x00B0, C.addressof(start), C.addressof(end)) is None:
+            return None
+        return C.string_at(C.addressof(text), length * 2), start.value, end.value
+
+    def window_region(self, display, focused, size):
+        if not focused or not focused[0]:
+            return None
+        hwnd = focused[0]
+        pid = self.desktop._pid(hwnd)
+        if not pid or pid == os.getpid():
+            return None
+        screen = self._monitor(display)
+        rect = W.RECT()
+        if (size != (screen.right - screen.left, screen.bottom - screen.top)
+                or not self.api.GetWindowRect(hwnd, C.byref(rect))):
+            return None
+        left, top = max(rect.left, screen.left), max(rect.top, screen.top)
+        right, bottom = min(rect.right, screen.right), min(rect.bottom, screen.bottom)
+        w, h = right - left, bottom - top
+        if w < 120 or h < 80 or w * h >= 0.80 * size[0] * size[1]:
+            return None
+        return left - screen.left, top - screen.top, w, h
+
     def perform(self, kind, action, target, focus, approved, cancel):
         if self.target_at(target.x, target.y) != target:
             raise ProviderError("마우스·키보드 입력 직전에 대상 창이 바뀌었습니다.")

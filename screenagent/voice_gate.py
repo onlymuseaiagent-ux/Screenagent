@@ -20,7 +20,8 @@ def wav_clip(pcm: bytes, rate: int, channels: int) -> AudioClip:
 
 
 class SpeechGate:
-    def __init__(self, rate: int, channels: int) -> None:
+    def __init__(self, rate: int, channels: int, silence_frames: int = 33) -> None:
+        self.silence_frames = silence_frames
         self.rate = rate
         self.channels = channels
         self._size = rate // 50 * channels * 2
@@ -61,7 +62,7 @@ class SpeechGate:
             self._recorded.append(block)
             self._silence = 0 if loud else self._silence + 1
             self._voiced += loud
-            if self._silence >= 33 or len(self._recorded) >= 750:
+            if self._silence >= self.silence_frames or len(self._recorded) >= 750:
                 utterance = wav_clip(b"".join(self._recorded), self.rate, self.channels) if self._voiced >= 9 else None
                 self._reset_segment()
                 if utterance is not None:

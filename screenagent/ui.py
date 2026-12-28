@@ -850,7 +850,9 @@ class ControlBar(QWidget):
                 self._speech_gate.reset()
             return
         if self._speech_gate is None:
-            self._speech_gate = SpeechGate(rate, channels)
+            # Short literal commands in offline mode can end with less silence.
+            quiet = 23 if self.guide.local_only else 33
+            self._speech_gate = SpeechGate(rate, channels, silence_frames=quiet)
         began, clip = self._speech_gate.feed(samples)
         if began:
             self.guide.clear_annotation()

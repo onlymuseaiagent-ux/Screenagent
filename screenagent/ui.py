@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 from .actions import Review, control_word
 from .runner import CommandRunner
 from .audio import Microphone
-from .gemini import DEFAULT_MODEL, Gemini, ProviderError
+from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice
+from .transport import ProviderError
 from .guide import Guidance
 from .jobs import Jobs
 from .live_guide import LiveGuide
@@ -32,7 +33,7 @@ from .session import AgentRequest, Mode, Phase, Session
 from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP, KEYS, Modifier, Shortcut, ensure_distinct
 from .voice_gate import SpeechGate
 from .win_hotkeys import WindowsHotkeys
-from .windows_data import FocusedEditor, read_gemini_key
+from .windows_data import FocusedEditor, read_key
 
 STYLE = """
 QWidget { background: #142321; color: #eef7f3; font-size: 13px; }
@@ -170,17 +171,18 @@ class ControlBar(QWidget):
         self._hold_recording = False
         self._hold_delay = QTimer(self, singleShot=True, interval=225)
         self._hold_delay.timeout.connect(self._begin_hold)
-        key_status = ""
-        try:
-            self.gemini_key = read_gemini_key()
-        except (RuntimeError, UnicodeError):
-            self.gemini_key = ""
-            key_status = "저장된 Gemini 키를 읽을 수 없습니다. 설정에서 다시 연결하세요."
-        self.session.feedback = key_status
-        self.guide = LiveGuide(self, app, self.settings, self.jobs, lambda: self.gemini_key,
+        self.keys = {}
+        self.verified: set[ModelChoice] = set()
+        for provider, label in NAMES.items():
+            try:
+                self.keys[provider] = read_key(provider)
+            except (RuntimeError, UnicodeError):
+                self.keys[provider] = ""
+                self.session.feedback = f"저장된 {label} 키를 읽을 수 없습니다. 설정에서 다시 연결하세요."
+        self.guide = LiveGuide(self, app, self.settings, self.jobs, self._screen_model,
                                self._render, self._show_notice)
         self.guide.lost.connect(self._screen_lost)
-        self.runner = CommandRunner(self, self.guide, self.jobs, self.settings, lambda: self.gemini_key)
+        self.runner = CommandRunner(self, self.guide, self.jobs, self.settings, self._screen_model)
         self.runner.changed.connect(self._render)
         self.runner.finished.connect(self._report)
         self.runner.review_requested.connect(self._announce_review)
@@ -364,12 +366,30 @@ class ControlBar(QWidget):
         self.settings.sync()
         self._apply_shortcuts()
 
+    def _screen_model(self) -> ModelChoice:
+        name = self.settings.value("screen/provider", "gemini")
+        model = self.settings.value(f"{name}/model", DEFAULTS.get(name, ""))
+        choice = ModelChoice(name, model, self.keys.get(name, ""))
+        if name != "gemini" and choice not in self.verified:
+            raise ProviderError("설정의 API 연결에서 화면 모델에 시험 이미지를 보내고 저장하세요.")
+        return choice
+
+    def _speech_model(self) -> ModelChoice:
+        name = self.settings.value("voice/provider", "demo")
+        if name not in ("gemini", "openai"):
+            raise ProviderError("설정에서 음성 인식 서비스를 선택하세요.")
+        model = (self.settings.value("openai/audio", OPENAI_AUDIO) if name == "openai"
+                 else self.settings.value("gemini/model", DEFAULTS["gemini"]))
+        return ModelChoice(name, model, self.keys.get(name, ""))
+
     def _edit_preferences(self) -> None:
         self._stop()
-        dialog = PreferencesDialog(self, self.settings, self.gemini_key)
+        dialog = PreferencesDialog(self, self.settings, self.keys, self.verified)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.gemini_key = dialog.key
+            self.keys = dialog.keys
+            self.verified = dialog.verified
             self._apply_shortcuts()
+        dialog.deleteLater()
         self._render()
 
     def _mode_button(self, mode: Mode) -> QPushButton:
@@ -438,10 +458,10 @@ class ControlBar(QWidget):
         if self.session.phase == Phase.WORKING or self.jobs.active("audio"):
             return
         if not self.settings.value("voice/send", False, type=bool):
-            self.session.feedback = "설정에서 Gemini 음성 전송을 켜세요."
+            self.session.feedback = "설정에서 음성 전송을 켜세요."
             return
         try:
-            Gemini(self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL))
+            self._speech_model()
             self._record_target = self.editor.current()
             self.mic.start()
         except (ProviderError, RuntimeError) as error:
@@ -464,9 +484,13 @@ class ControlBar(QWidget):
         revision = self.session.end_recording()
         target = self._record_target
         self._record_target = None
-        key, model = self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL)
+        try:
+            choice = self._speech_model()
+        except ProviderError as error:
+            self._mic_failed(str(error))
+            return
         self.jobs.start(
-            "audio", lambda cancel: Gemini(key, model, cancel).transcribe(clip),
+            "audio", lambda cancel: choice.transcribe(clip, cancel),
             lambda result, error: self._receive_transcript(revision, target, result, error),
         )
         self._render()
@@ -660,10 +684,10 @@ class ControlBar(QWidget):
             return
         self.guide.clear_annotation()
         if not self.settings.value("voice/send", False, type=bool):
-            self._show_notice("설정에서 Gemini 음성 전송을 켜세요.")
+            self._show_notice("설정에서 음성 전송을 켜세요.")
             return
         try:
-            Gemini(self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL))
+            self._speech_model()
             self._stop_listener()
             self.mic.start()
         except RuntimeError as error:
@@ -691,6 +715,7 @@ class ControlBar(QWidget):
                 or not self.settings.value("screen/send", False, type=bool)):
             return
         try:
+            self._speech_model()
             self.mic.start(streaming=True)
         except RuntimeError as error:
             self._show_notice(str(error))
@@ -721,7 +746,11 @@ class ControlBar(QWidget):
 
     def _send_voice_goal(self, clip: AudioClip) -> None:
         wake = self.settings.value("screen/wake", "").strip() if self._listening else ""
-        key, model = self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL)
+        try:
+            choice = self._speech_model()
+        except ProviderError as error:
+            self._mic_failed(str(error))
+            return
         self.session.feedback = "음성 요청을 인식하는 중입니다."
 
         def receive(result, error):
@@ -739,7 +768,7 @@ class ControlBar(QWidget):
                     self._start_agent()
             self._start_listener()
 
-        self.jobs.start("audio", lambda cancel: Gemini(key, model, cancel).transcribe(clip), receive)
+        self.jobs.start("audio", lambda cancel: choice.transcribe(clip, cancel), receive)
         self._render()
 
     def _schedule_preview(self, request: AgentRequest) -> None:
@@ -769,16 +798,26 @@ class ControlBar(QWidget):
         self.dictation_button.setEnabled(phase != Phase.WORKING)
         self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
+        screen_service = NAMES.get(self.settings.value("screen/provider", "gemini"), "")
+        speech_service = NAMES.get(self.settings.value("voice/provider", "demo"), "")
         sends = []
         if self.jobs.in_flight("audio"):
-            sends.append("Gemini 음성")
+            sends.append(f"{speech_service} 음성" if self.jobs.active("audio") else "이전 음성")
         if self.jobs.in_flight("guide", "screen", "plan", "reading"):
-            sends.append("Gemini 화면")
+            current = any(self.jobs.active(k) for k in ("guide", "screen", "plan", "reading"))
+            sends.append(f"{screen_service} 화면" if current else "이전 화면")
         sending = " · ".join(sends) + " 전송 요청 중" if sends else "외부 전송 없음"
         screen_status = "화면 관찰 중" if self.guide.capturing else (
             "화면 관찰 대기" if self.guide.active else "화면 수집 꺼짐"
         )
-        self.privacy.setText(f"{mic} · {screen_status} · {sending} · 저장 안 함")
+        if self.guide.active and self.settings.value("screen/send", False, type=bool):
+            screen_status += f" ({screen_service})"
+        if agent and not self.settings.value("screen/control", True, type=bool):
+            screen_status += " · 읽기 전용"
+        if self.mic.active:
+            mic += f" ({speech_service})"
+        self.privacy.setWordWrap(True)
+        self.privacy.setText(f"{mic} · {screen_status} · {sending} · 원본 저장 안 함")
         self.screen_button.setText("화면 관찰 종료" if self.guide.active else "화면 관찰 시작")
         self.screen_button.setEnabled(self.guide.active or phase == Phase.IDLE)
         self.voice_goal_button.setText("음성 요청 종료" if self._voice_goal else "음성으로 요청")

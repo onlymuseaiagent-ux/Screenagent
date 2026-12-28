@@ -6,7 +6,10 @@ import sys
 from ctypes import wintypes as W
 from dataclasses import dataclass
 
-_CRED_TARGET = "Screenagent/Gemini"
+_CREDENTIALS = {
+    "gemini": "Screenagent/Gemini", "nvidia": "Screenagent/NVIDIA",
+    "openai": "Screenagent/OpenAI", "claude": "Screenagent/Claude",
+}
 _ERROR_NOT_FOUND = 1168
 
 
@@ -20,7 +23,7 @@ class _Credential(C.Structure):
     ]
 
 
-def read_gemini_key() -> str:
+def read_key(provider: str) -> str:
     if sys.platform != "win32":
         return ""
     api = C.WinDLL("advapi32", use_last_error=True)
@@ -29,7 +32,7 @@ def read_gemini_key() -> str:
     api.CredReadW.restype = W.BOOL
     api.CredFree.argtypes = [C.c_void_p]
     api.CredFree.restype = None
-    if not api.CredReadW(_CRED_TARGET, 1, 0, C.byref(pointer)):
+    if not api.CredReadW(_CREDENTIALS[provider], 1, 0, C.byref(pointer)):
         if C.get_last_error() == _ERROR_NOT_FOUND:
             return ""
         raise RuntimeError("Windows 자격 증명 저장소를 읽을 수 없습니다.")
@@ -40,21 +43,21 @@ def read_gemini_key() -> str:
         api.CredFree(pointer)
 
 
-def store_gemini_key(key: str) -> None:
+def store_key(provider: str, key: str) -> None:
     if sys.platform != "win32":
         raise RuntimeError("Windows에서만 API 키를 저장할 수 있습니다.")
     api = C.WinDLL("advapi32", use_last_error=True)
     if not key:
         api.CredDeleteW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD]
         api.CredDeleteW.restype = W.BOOL
-        if not api.CredDeleteW(_CRED_TARGET, 1, 0) and C.get_last_error() != _ERROR_NOT_FOUND:
+        if not api.CredDeleteW(_CREDENTIALS[provider], 1, 0) and C.get_last_error() != _ERROR_NOT_FOUND:
             raise RuntimeError("Windows 자격 증명을 삭제할 수 없습니다.")
         return
     blob = bytearray(key.encode("utf-8"))
     buffer = (C.c_ubyte * len(blob)).from_buffer(blob)
     record = _Credential()
     record.Type = 1  # CRED_TYPE_GENERIC
-    record.TargetName = _CRED_TARGET
+    record.TargetName = _CREDENTIALS[provider]
     record.CredentialBlobSize = len(blob)
     record.CredentialBlob = buffer
     record.Persist = 2  # CRED_PERSIST_LOCAL_MACHINE, for this user

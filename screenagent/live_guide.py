@@ -5,15 +5,15 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from .gemini import DEFAULT_MODEL, Gemini
-from .guide import GeminiGuide, Guidance, ObservationRate, scene_changed
+from .models import ModelChoice
+from .guide import ScreenGuide, Guidance, ObservationRate, scene_changed
 from .screen_view import GuideOverlay, SystemVoice, WindowAnchor, capture, exclude_from_capture
 
 
 class LiveGuide(QObject):
     lost = Signal(str)
 
-    def __init__(self, parent, app, settings, jobs, key: Callable[[], str],
+    def __init__(self, parent, app, settings, jobs, choice: Callable[[], ModelChoice],
                  changed: Callable[[], None], notice: Callable[[str], None]) -> None:
         super().__init__(parent)
         self.parent_bar = parent
@@ -21,7 +21,7 @@ class LiveGuide(QObject):
         app.screenRemoved.connect(self._screen_removed)
         self.settings = settings
         self.jobs = jobs
-        self.key = key
+        self.choice = choice
         self.changed = changed
         self.notice = notice
         self.overlay = GuideOverlay(parent)
@@ -36,6 +36,7 @@ class LiveGuide(QObject):
         self._geometry = None
         self._presented_fingerprint = b""
         self._patch = b""
+        self.continuous = True
         self._goal_busy = False
         self._paused = False
         self.context = ""
@@ -47,7 +48,7 @@ class LiveGuide(QObject):
 
     @property
     def capturing(self) -> bool:
-        return self.active and not self._paused and (
+        return self.active and (self.continuous or self._goal_busy) and not self._paused and (
             not self.overlay.isVisible() or self.overlay.excluded
         )
 
@@ -58,10 +59,10 @@ class LiveGuide(QObject):
         if selected is None:
             raise RuntimeError("선택한 모니터를 찾을 수 없습니다. 설정에서 다시 선택하세요.")
         if self.settings.value("screen/send", False, type=bool):
-            self._client()
-        frame = capture(selected)
+            self.choice()
+        self.continuous = self.settings.value("screen/continuous", True, type=bool)
+        self._geometry = capture(selected).geometry if self.continuous else selected.geometry().getRect()
         self.screen = selected
-        self._geometry = frame.geometry
         self._rate = ObservationRate()
         self._paused = False
         self.context = self.error = ""
@@ -112,7 +113,7 @@ class LiveGuide(QObject):
     def ask(self, goal: str, complete: Callable[[Guidance | None, str], bool]) -> None:
         self.clear_annotation()
         if not self.active or self._paused or not self.settings.value("screen/send", False, type=bool):
-            complete(None, "화면 관찰을 시작하고 설정에서 Gemini 화면 전송을 켜세요.")
+            complete(None, "화면 관찰을 시작하고 설정에서 화면 전송을 켜세요.")
             return
         if self.jobs.active("guide"):
             complete(None, "이전 화면 요청이 끝난 뒤 다시 시도하세요.")
@@ -121,9 +122,8 @@ class LiveGuide(QObject):
             self._lost_screen()
             complete(None, "선택한 모니터가 연결 해제되었습니다.")
             return
-        key, model = self.key(), self.settings.value("gemini/model", DEFAULT_MODEL)
         try:
-            self._client()
+            choice = self.choice()
             frame = capture(self.screen)
             jpeg = frame.jpeg(1920)
         except RuntimeError as error:
@@ -170,7 +170,7 @@ class LiveGuide(QObject):
                     if not spoken:
                         self.notice("이 언어의 시스템 음성을 찾지 못해 텍스트로 안내합니다.")
 
-        self.jobs.start("guide", lambda cancel: GeminiGuide(Gemini(key, model, cancel)).point(goal, jpeg), receive)
+        self.jobs.start("guide", lambda cancel: ScreenGuide(choice.vision(cancel)).point(goal, jpeg), receive)
 
     def _tick(self) -> None:
         if self.screen is None:
@@ -188,7 +188,7 @@ class LiveGuide(QObject):
         interval = 100 if self._goal_busy else 250 if now < self._rate.fast_until else 500
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
-        if not self.capturing:
+        if not self.continuous or not self.capturing:
             return
         try:
             frame = capture(self.screen)
@@ -201,6 +201,7 @@ class LiveGuide(QObject):
         ):
             self.clear_annotation()
         if (self._goal_busy or not self.settings.value("screen/send", False, type=bool)
+                or not self.settings.value("screen/background", True, type=bool)
                 or self.jobs.active("screen") or self.jobs.active("guide")
                 or not self._rate.due(now, frame.fingerprint)):
             return
@@ -211,7 +212,11 @@ class LiveGuide(QObject):
             self._rate.failure(now)
             self.changed()
             return
-        key, model = self.key(), self.settings.value("gemini/model", DEFAULT_MODEL)
+        try:
+            choice = self.choice()
+        except RuntimeError as error:
+            self._lost_screen(str(error))
+            return
         self._rate.sent(now, frame.fingerprint)
 
         def receive(summary, error):
@@ -224,10 +229,7 @@ class LiveGuide(QObject):
                 self.context = summary
             self.changed()
 
-        self.jobs.start("screen", lambda cancel: GeminiGuide(Gemini(key, model, cancel)).observe(jpeg), receive)
-
-    def _client(self) -> Gemini:
-        return Gemini(self.key(), self.settings.value("gemini/model", DEFAULT_MODEL))
+        self.jobs.start("screen", lambda cancel: ScreenGuide(choice.vision(cancel)).observe(jpeg), receive)
 
     def _lost_screen(self, message: str = "선택한 모니터가 연결 해제되어 관찰을 중지했습니다.") -> None:
         self.stop()

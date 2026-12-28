@@ -5,22 +5,13 @@ import json
 import re
 from collections.abc import Callable
 from threading import Event
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
+
+from .transport import ProviderError, send
 
 from .providers import AudioClip, Transcript
 
 DEFAULT_MODEL = "gemini-flash-latest"
-_MAX_RESPONSE = 512_000
-
-
-class ProviderError(RuntimeError):
-    pass
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        return None
 
 
 def media_part(data: bytes, mime_type: str) -> dict:
@@ -42,7 +33,7 @@ class Gemini:
         self._key = key.strip()
         self._model = configured_model(model)
         self._cancel = cancel
-        self._open = open_request or build_opener(_NoRedirect()).open
+        self._open = open_request
         if not self._key or not re.fullmatch(r"[A-Za-z0-9_-]{10,256}", self._key):
             raise ProviderError("설정에서 Gemini API 키를 확인하세요.")
 
@@ -75,26 +66,8 @@ class Gemini:
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
-        if self._cancel is not None and self._cancel.is_set():
-            raise ProviderError("전송이 취소되었습니다.")
+        response = send("Gemini", request, self._cancel, self._open)
         try:
-            with self._open(request, timeout=25) as response:
-                payload = response.read(_MAX_RESPONSE + 1)
-        except HTTPError as error:
-            hint = {
-                400: "키 또는 모델 설정을 확인하세요.",
-                401: "API 키를 확인하세요.",
-                403: "이 키의 모델 사용 권한을 확인하세요.",
-                404: "계정에서 사용 가능한 모델 ID로 바꾸세요.",
-                429: "요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요.",
-            }.get(error.code, "잠시 뒤 다시 시도하세요.")
-            raise ProviderError(f"Gemini 요청 실패 ({error.code}) · {hint}") from None
-        except (URLError, OSError):
-            raise ProviderError("Gemini에 연결하지 못했습니다. 네트워크를 확인하세요.") from None
-        try:
-            if len(payload) > _MAX_RESPONSE:
-                raise ValueError("response too large")
-            response = json.loads(payload)
             candidate = response["candidates"][0]
             if candidate.get("finishReason", "STOP") != "STOP":
                 raise ValueError("incomplete response")

@@ -27,6 +27,7 @@ class ControlBarTests(TestCase):
                 settings_path, QSettings.Format.IniFormat
             ))
         )
+        self.enterContext(patch("screenagent.ui.read_key", return_value=""))
         self.bar = ControlBar(self.app)
         self.addCleanup(self.bar.close)
         self.bar.show()
@@ -130,8 +131,8 @@ class ControlBarTests(TestCase):
         guide_api.point.return_value = Guidance("저장 버튼입니다.", Mark(100, 100, 200, 200))
         guide_api.observe.return_value = "테스트 화면"
         self.enterContext(patch("screenagent.live_guide.capture", return_value=frame))
-        self.enterContext(patch("screenagent.live_guide.GeminiGuide", return_value=guide_api))
-        self.bar.gemini_key = "test_key_fixture"
+        self.enterContext(patch("screenagent.live_guide.ScreenGuide", return_value=guide_api))
+        self.bar.keys["gemini"] = "test_key_fixture"
         self.bar.settings.setValue("screen/send", True)
         self.bar.settings.setValue("screen/voice", False)
         self.bar.settings.setValue("screen/listen", False)
@@ -211,7 +212,7 @@ class ControlBarTests(TestCase):
         from PySide6.QtGui import QImage
         from screenagent.screen_view import CapturedScreen
 
-        self.bar.gemini_key = "test_key_fixture"
+        self.bar.keys["gemini"] = "test_key_fixture"
         self.bar.settings.setValue("screen/send", True)
         self.bar.settings.setValue("screen/voice", False)
         self.bar.settings.setValue("screen/listen", False)
@@ -221,7 +222,7 @@ class ControlBarTests(TestCase):
         frame = CapturedScreen(image, bytes(240), geometry)
         self.enterContext(patch("screenagent.live_guide.capture", return_value=frame))
         self.enterContext(patch("screenagent.runner.capture", return_value=frame))
-        self.enterContext(patch("screenagent.live_guide.GeminiGuide.observe", return_value="sample"))
+        self.enterContext(patch("screenagent.live_guide.ScreenGuide.observe", return_value="sample"))
         planner = self.enterContext(patch("screenagent.runner.plan", return_value=steps))
         self.enterContext(patch("screenagent.runner.input_stamp", return_value=42))
         self.bar.agent_mode.click()
@@ -313,3 +314,77 @@ class ControlBarTests(TestCase):
         QTest.qWait(600)
         driver.perform.assert_not_called()
         self.assertFalse(self.bar.guide.active)
+
+    def test_separate_screen_and_audio_keys_and_required_image_check(self):
+        from screenagent.preferences import PreferencesDialog
+
+        dialog = PreferencesDialog(self.bar, self.bar.settings, self.bar.keys, set())
+        self.addCleanup(dialog.close)
+        dialog.show()
+        dialog.accounts["gemini"].new_key.setText("dummy_voice_fixture")
+        dialog.provider.setCurrentIndex(dialog.provider.findData("gemini"))
+        dialog.send_audio.setChecked(True)
+        dialog.account_selector.setCurrentIndex(dialog.account_selector.findData("nvidia"))
+        screen = dialog.accounts["nvidia"]
+        screen.new_key.setText("dummy_screen_fixture")
+        screen.model.setEditText("acme/vision")
+        dialog.screen_provider.setCurrentIndex(dialog.screen_provider.findData("nvidia"))
+        dialog.send_screen.setChecked(True)
+        dialog.save.click()
+        self.assertIn("시험 이미지", dialog.error.text())
+        self.assertFalse(dialog.settings.contains("screen/provider"))
+        with patch("screenagent.preferences.check_image") as probe:
+            dialog.test.click()
+            self._wait_for(lambda: not dialog.jobs.active("check"))
+            self.assertTrue(probe.call_args.args[1].startswith(b"\x89PNG"))
+            self.assertEqual(probe.call_args.args[0].key, "dummy_screen_fixture")
+        dialog.save.click()
+        self.bar.keys = dialog.keys
+        self.bar.verified = dialog.verified
+        self.assertEqual(self.bar._speech_model().provider, "gemini")
+        self.assertEqual(self.bar._screen_model().provider, "nvidia")
+        self.assertNotIn("fixture", Path(dialog.settings.fileName()).read_text())
+        self.bar.keys["nvidia"] = "other_key_fixture"
+        with self.assertRaisesRegex(RuntimeError, "시험 이미지"):
+            self.bar._screen_model()
+
+    def test_on_demand_skips_idle_capture_and_read_only_blocks_desktop_steps(self):
+        from screenagent.actions import Kind, Step
+        self.bar.settings.setValue("screen/control", False)
+        self.bar.settings.setValue("screen/continuous", False)
+        with patch("screenagent.live_guide.capture") as idle:
+            self.bar.agent_mode.click()
+            self.bar.screen_button.click()
+            self.bar.guide._tick()
+            idle.assert_not_called()
+            self.assertFalse(self.bar.guide.capturing)
+            self.bar.stop_button.click()
+        planner, driver = self._execution_mode([Step(Kind.NOTE)])
+        self._wait_for(lambda: not self.bar.runner.busy)
+        planner.assert_called_once()
+        self.assertIn("읽기 전용", self.bar.feedback.text())
+        driver.perform.assert_not_called()
+
+    def test_removing_linked_key_turns_off_both_transfers(self):
+        from screenagent.preferences import PreferencesDialog
+        settings = self.bar.settings
+        for key in ("voice/send", "screen/send"):
+            settings.setValue(key, True)
+        settings.setValue("voice/provider", "gemini")
+        dialog = PreferencesDialog(self.bar, settings, {"gemini": "dummy_key_fixture"}, set())
+        self.addCleanup(dialog.close)
+        dialog.accounts["gemini"].erase.setChecked(True)
+        with patch("screenagent.preferences.store_key"):
+            dialog.save.click()
+        self.assertFalse(settings.value("screen/send", type=bool))
+        self.assertFalse(settings.value("voice/send", type=bool))
+        self.assertEqual(dialog.keys["gemini"], "")
+
+    def test_key_pasted_in_model_field_is_not_saved(self):
+        from screenagent.preferences import PreferencesDialog
+        dialog = PreferencesDialog(self.bar, self.bar.settings, {}, set())
+        self.addCleanup(dialog.close)
+        dialog.accounts["nvidia"].model.setEditText("nvapi-test-placeholder")
+        dialog.save.click()
+        self.assertIn("API 키", dialog.error.text())
+        self.assertFalse(dialog.settings.contains("nvidia/model"))

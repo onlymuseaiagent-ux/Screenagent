@@ -6,7 +6,7 @@ from threading import Event
 
 from PySide6.QtCore import QObject, QTimer
 
-from .gemini import ProviderError
+from .transport import ProviderError
 
 
 class Jobs(QObject):

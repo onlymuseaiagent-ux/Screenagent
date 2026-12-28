@@ -4,7 +4,9 @@ import json
 from dataclasses import dataclass
 from math import inf
 
-from .gemini import Gemini, ProviderError, media_part
+from .gemini import media_part
+from .models import Vision
+from .transport import ProviderError
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,8 @@ def guidance_from_response(payload: dict) -> Guidance:
     return Guidance(caption, Mark(top, left, bottom, right))
 
 
-class GeminiGuide:
-    def __init__(self, client: Gemini) -> None:
+class ScreenGuide:
+    def __init__(self, client: Vision) -> None:
         self.client = client
 
     def point(self, goal: str, jpeg: bytes) -> Guidance:

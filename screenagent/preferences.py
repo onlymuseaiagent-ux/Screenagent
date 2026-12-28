@@ -1,54 +1,149 @@
-"""Capture and provider preferences. Credentials are handled separately."""
+"""App preferences. Credentials go to memory or Windows Credential Manager only."""
 
+import random
 import sys
 
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
+    QLineEdit, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .gemini import DEFAULT_MODEL, Gemini, ProviderError, configured_model
-from .windows_data import store_gemini_key
+from .jobs import Jobs
+from .models import DEFAULTS, NAMES, OPENAI_AUDIO, ModelChoice, check_image, check_key, check_model, list_models
+from .transport import ProviderError, usage
+from .windows_data import store_key
 
 
-class PreferencesDialog(QDialog):
-    def __init__(self, parent, settings, key: str) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Screenagent 설정")
-        self.settings = settings
+def test_pattern():
+    colors = random.sample(["red", "blue", "green", "yellow"], 3)
+    image = QImage(384, 128, QImage.Format.Format_RGB32)
+    painter = QPainter(image)
+    for i, color in enumerate(colors):
+        painter.fillRect(i * 128, 0, 128, 128, QColor(color))
+    painter.end()
+    data = QByteArray()
+    device = QBuffer(data)
+    device.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not image.save(device, "PNG"):
+        raise ProviderError("시험 이미지를 만들 수 없습니다.")
+    return bytes(data), colors
+
+
+class Account(QWidget):
+    def __init__(self, provider, settings, key):
+        super().__init__()
+        self.provider = provider
         self.current_key = key
-        self.key = key
-        self.provider = QComboBox()
-        self.provider.addItem("오프라인 예시", "demo")
-        self.provider.addItem("Gemini 음성 인식", "gemini")
-        index = self.provider.findData(settings.value("voice/provider", "demo"))
-        self.provider.setCurrentIndex(max(0, index))
-        self.auto_insert = QCheckBox("처음 입력란이 그대로 열려 있으면 자동 삽입")
-        self.auto_insert.setChecked(settings.value("voice/auto_insert", True, type=bool))
-        self.hold = QCheckBox("키를 누르는 동안 녹음")
-        self.hold.setChecked(settings.value("voice/hold", False, type=bool))
-        self.send_audio = QCheckBox("녹음이 끝나면 음성을 Gemini로 전송")
-        self.send_audio.setChecked(settings.value("voice/send", False, type=bool))
-        self.model = QLineEdit(str(settings.value("gemini/model", DEFAULT_MODEL)))
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model.setMaxVisibleItems(10)
+        self.model.lineEdit().setPlaceholderText("모델 목록에서 선택하거나 ID 입력")
+        self.model.setEditText(settings.value(f"{provider}/model", DEFAULTS[provider]))
         self.new_key = QLineEdit()
         self.new_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.new_key.setPlaceholderText("연결된 키 있음 · 새 키만 입력" if key else "API 키 입력")
+        self.new_key.setPlaceholderText("연결된 키 있음 · 교체할 때만 입력" if key else "API 키 입력")
         self.persist = QCheckBox("새 키를 Windows 자격 증명 저장소에 보관")
         self.persist.setEnabled(sys.platform == "win32")
         self.erase = QCheckBox("연결된 키 삭제")
         self.erase.setEnabled(bool(key))
-        self.error = QLabel()
-        self.error.setObjectName("warning")
-        self.error.setWordWrap(True)
-        form = QFormLayout()
-        form.addRow("음성 인식", self.provider)
-        form.addRow("", self.auto_insert)
-        form.addRow("", self.hold)
-        form.addRow("", self.send_audio)
-        form.addRow("Gemini 모델 ID", self.model)
-        form.addRow("Gemini API 키", self.new_key)
+        self.audio = None
+        form = QFormLayout(self)
+        form.addRow(f"{NAMES[provider]} 키", self.new_key)
         form.addRow("", self.persist)
         form.addRow("", self.erase)
+        form.addRow("화면·음성 모델 ID" if provider == "gemini" else "화면 모델 ID", self.model)
+        if provider == "openai":
+            self.audio = QLineEdit(settings.value("openai/audio", OPENAI_AUDIO))
+            form.addRow("음성 모델 ID", self.audio)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        form.addRow(self.status)
+
+    def key(self):
+        added = self.new_key.text().strip()
+        if self.erase.isChecked():
+            if added:
+                raise ProviderError("새 키 입력과 키 삭제 중 하나를 선택하세요.")
+            return ""
+        if added:
+            check_key(self.provider, added)
+        return added or self.current_key
+
+    def choice(self):
+        return ModelChoice(self.provider, self.model.currentText().strip(), self.key())
+
+
+class PreferencesDialog(QDialog):
+    def __init__(self, parent, settings, keys: dict[str, str], verified: set[ModelChoice]):
+        super().__init__(parent)
+        self.setWindowTitle("Screenagent 설정")
+        self.setMinimumWidth(480)
+        self.settings = settings
+        self.keys = keys.copy()
+        self.verified = verified.copy()
+        self.jobs = Jobs(self._busy, self)
+        self.tabs = QTabWidget()
+        self.accounts = {}
+        self.account_pages = QStackedWidget()
+        self.account_selector = QComboBox()
+        self.screen_provider = QComboBox()
+        for name, label in NAMES.items():
+            self.screen_provider.addItem(label, name)
+            self.account_selector.addItem(label, name)
+            page = Account(name, settings, keys.get(name, ""))
+            self.accounts[name] = page
+            self.account_pages.addWidget(page)
+        index = self.screen_provider.findData(settings.value("screen/provider", "gemini"))
+        self.screen_provider.setCurrentIndex(max(index, 0))
+        self.account_selector.currentIndexChanged.connect(self.account_pages.setCurrentIndex)
+        self.account_selector.setCurrentIndex(max(index, 0))
+        self.fetch = QPushButton("모델 목록 조회")
+        self.test = QPushButton("시험 이미지 전송")
+        self.fetch.clicked.connect(lambda: self._check(False))
+        self.test.clicked.connect(lambda: self._check(True))
+        actions = QHBoxLayout()
+        actions.addWidget(self.fetch)
+        actions.addWidget(self.test)
+        service_tab = QWidget()
+        service_layout = QVBoxLayout(service_tab)
+        service_layout.addWidget(self.account_selector)
+        service_layout.addWidget(self.account_pages)
+        service_layout.addLayout(actions)
+        hint = QLabel("시험은 색상 도형 한 장을 선택한 서비스로 보냅니다. API 요금이 발생할 수 있습니다.")
+        hint.setWordWrap(True)
+        service_layout.addWidget(hint)
+        service_layout.addStretch()
+        self.tabs.addTab(service_tab, "API 연결")
+
+        self.provider = QComboBox()
+        self.provider.addItem("오프라인 예시", "demo")
+        self.provider.addItem("Gemini", "gemini")
+        self.provider.addItem("OpenAI", "openai")
+        self.provider.setCurrentIndex(max(0, self.provider.findData(settings.value("voice/provider", "demo"))))
+        self.send_audio = self._option("voice/send", "받아쓰기와 음성 명령 전송", False)
+        self.auto_insert = self._option("voice/auto_insert", "입력란이 그대로면 자동 삽입", True)
+        self.hold = self._option("voice/hold", "키를 누르는 동안 녹음", False)
+        self.auto_listen = self._option("screen/listen", "화면 관찰 중 계속 듣기", True)
+        self.wake = QLineEdit(settings.value("screen/wake", ""))
+        self.wake.setMaxLength(20)
+        self.wake.setPlaceholderText("비우면 호출어 없이 듣기")
+        self.speak_guide = self._option("screen/voice", "안내와 결과를 시스템 음성으로 읽기", True)
+        voice_tab = QWidget()
+        voice_form = QFormLayout(voice_tab)
+        voice_form.addRow("음성 인식", self.provider)
+        for option in (self.send_audio, self.auto_insert, self.hold, self.auto_listen):
+            voice_form.addRow("", option)
+        voice_form.addRow("호출어", self.wake)
+        voice_form.addRow("", self.speak_guide)
+        note = QLabel("계속 듣기는 발화마다 음성을 전송하고 인식된 문장에서 호출어를 확인합니다.")
+        note.setWordWrap(True)
+        voice_form.addRow(note)
+        self.tabs.addTab(voice_tab, "음성과 받아쓰기")
+
         self.display = QComboBox()
         self.display.addItem("주 모니터", "")
         for screen in QGuiApplication.screens():
@@ -58,57 +153,142 @@ class PreferencesDialog(QDialog):
         if self.display.findData(selected) < 0:
             self.display.addItem(f"연결 안 됨 · {selected}", selected)
         self.display.setCurrentIndex(self.display.findData(selected))
-        self.send_screen = QCheckBox("관찰한 화면을 Gemini로 전송")
-        self.send_screen.setChecked(settings.value("screen/send", False, type=bool))
-        self.speak_guide = QCheckBox("안내와 실행 결과를 음성으로 읽기")
-        self.speak_guide.setChecked(settings.value("screen/voice", True, type=bool))
-        self.auto_listen = QCheckBox("관찰 중 계속 듣기 (발화별 Gemini 전송)")
-        self.auto_listen.setChecked(settings.value("screen/listen", True, type=bool))
-        self.wake = QLineEdit(str(settings.value("screen/wake", "")))
-        self.wake.setMaxLength(20)
-        self.wake.setPlaceholderText("비우면 호출어 없이 듣기")
+        self.send_screen = self._option("screen/send", "화면 이미지와 요청 전송", False)
+        self.screen_provider.currentIndexChanged.connect(lambda: self.send_screen.setChecked(False))
+        self.provider.currentIndexChanged.connect(lambda: self.send_audio.setChecked(False))
+        self.continuous = self._option("screen/continuous", "계속 캡처 (끄면 요청 및 단계 확인 시만)", True)
+        self.control = self._option("screen/control", "명령 실행에서 Windows 앱 조작 허용", True)
+        for name, page in self.accounts.items():
+            page.erase.toggled.connect(lambda checked, p=name: self._erase_changed(p, checked))
+        self.background = self._option("screen/background", "대기 중에도 화면 요약 요청", True)
+        screen_tab = QWidget()
+        form = QFormLayout(screen_tab)
         form.addRow("관찰 모니터", self.display)
+        form.addRow("화면 분석 · 계획", self.screen_provider)
+        form.addRow("", self.continuous)
+        form.addRow("", self.control)
+        self.continuous.toggled.connect(self.background.setEnabled)
+        self.background.setEnabled(self.continuous.isChecked())
         form.addRow("", self.send_screen)
-        form.addRow("", self.speak_guide)
-        form.addRow("", self.auto_listen)
-        form.addRow("호출어", self.wake)
+        form.addRow("", self.background)
+        form.addRow(QLabel("이번 실행의 요청 시도 · 본문 크기"))
+        counts = usage.snapshot()
+        for name, (calls, size) in counts.items():
+            form.addRow(name, QLabel(f"{calls}회 · {size / 1024:.1f} KiB"))
+        if not counts:
+            form.addRow(QLabel("아직 요청이 없습니다."))
+        self.tabs.addTab(screen_tab, "화면과 전송")
+        self.error = QLabel()
+        self.error.setObjectName("warning")
+        self.error.setWordWrap(True)
+        self.error.setTextFormat(Qt.TextFormat.PlainText)
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addWidget(self.tabs)
         layout.addWidget(self.error)
         buttons = QDialogButtonBox()
-        buttons.addButton("저장", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save = buttons.addButton("저장", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.finished.connect(lambda _: self.jobs.close())
 
-    def _save(self) -> None:
-        added_key = self.new_key.text().strip()
+    def _erase_changed(self, provider, checked):
+        if checked and provider == self.screen_provider.currentData():
+            self.send_screen.setChecked(False)
+        if checked and provider == self.provider.currentData():
+            self.send_audio.setChecked(False)
+
+    def _option(self, name, text, default):
+        checkbox = QCheckBox(text)
+        checkbox.setChecked(self.settings.value(name, default, type=bool))
+        return checkbox
+
+    def _busy(self):
+        busy = self.jobs.active("check")
+        for control in (self.test, self.fetch, self.account_pages, self.save, self.account_selector):
+            control.setEnabled(not busy)
+
+    def _check(self, image: bool):
+        page = self.account_pages.currentWidget()
         try:
-            model = configured_model(self.model.text())
-            if self.erase.isChecked() and added_key:
-                raise ProviderError("키를 교체하려면 새 키를 입력하고 삭제 선택을 해제하세요.")
-            if added_key:
-                Gemini(added_key, model)
-                if self.persist.isChecked():
-                    store_gemini_key(added_key)
-            if self.erase.isChecked() and sys.platform == "win32":
-                store_gemini_key("")
-        except (ProviderError, RuntimeError) as error:
+            provider, key = page.provider, page.key()
+            check_key(provider, key)
+            if image:
+                choice = page.choice()
+                png, expected = test_pattern()
+                self.verified.discard(choice)
+        except ProviderError as error:
+            page.status.setText(str(error))
+            return
+
+        def complete(result, error):
+            if error:
+                page.status.setText(error)
+            elif image:
+                self.verified.add(choice)
+                page.status.setText(f"{choice.model} · 이미지와 JSON 응답 확인")
+            else:
+                selected = page.model.currentText().strip()
+                page.model.clear()
+                page.model.addItems(result)
+                if selected:
+                    page.model.setCurrentText(selected)
+                page.status.setText(f"{len(result)}개 조회 · 화면용 모델은 시험 이미지로 확인하세요.")
+
+        page.status.setText(f"{NAMES[provider]}에 요청 중…")
+        if image:
+            work = lambda cancel: check_image(choice, png, expected, cancel)
+        else:
+            work = lambda cancel: list_models(provider, key, cancel)
+        self.jobs.start("check", work, complete)
+
+    def _save(self):
+        if self.jobs.active("check"):
+            return
+        screen, speech = self.screen_provider.currentData(), self.provider.currentData()
+        try:
+            keys = {provider: page.key() for provider, page in self.accounts.items()}
+            for name, page in self.accounts.items():
+                for model in [page.model.currentText().strip(), page.audio.text().strip() if page.audio else ""]:
+                    if model:
+                        if model in keys.values():
+                            raise ProviderError("모델 ID와 API 키는 다른 값이어야 합니다.")
+                        check_model(name, model)
+            if self.send_screen.isChecked():
+                choice = self.accounts[screen].choice()
+                if screen != "gemini" and choice not in self.verified:
+                    raise ProviderError("API 연결에서 선택한 화면 모델에 시험 이미지를 먼저 보내세요.")
+            if self.send_audio.isChecked():
+                if speech == "demo":
+                    raise ProviderError("음성 전송을 사용하려면 음성 인식 서비스를 선택하세요.")
+                page = self.accounts[speech]
+                ModelChoice(speech, (page.audio.text() if page.audio else page.model.currentText()).strip(),
+                            keys[speech])
+            for name, page in self.accounts.items():
+                if sys.platform == "win32" and (page.erase.isChecked() or (
+                        page.persist.isChecked() and page.new_key.text().strip())):
+                    store_key(name, keys[name])
+        except RuntimeError as error:
             self.error.setText(str(error))
             return
-        self.key = "" if self.erase.isChecked() else added_key or self.current_key
-        if self.key != self.current_key:
-            self.new_key.clear()
-        self.settings.setValue("voice/provider", self.provider.currentData())
-        self.settings.setValue("voice/auto_insert", self.auto_insert.isChecked())
-        self.settings.setValue("voice/hold", self.hold.isChecked())
-        self.settings.setValue("voice/send", self.send_audio.isChecked())
-        self.settings.setValue("gemini/model", model)
+        self.keys = keys
+        self.verified = {choice for choice in self.verified if keys[choice.provider] == choice.key}
+        for name, page in self.accounts.items():
+            self.settings.setValue(f"{name}/model", page.model.currentText().strip())
+            page.new_key.clear()
+        self.settings.setValue("openai/audio", self.accounts["openai"].audio.text().strip())
+        self.settings.setValue("voice/provider", speech)
+        self.settings.setValue("screen/provider", screen)
         self.settings.setValue("screen/display", self.display.currentData())
-        self.settings.setValue("screen/send", self.send_screen.isChecked())
-        self.settings.setValue("screen/voice", self.speak_guide.isChecked())
-        self.settings.setValue("screen/listen", self.auto_listen.isChecked())
         self.settings.setValue("screen/wake", self.wake.text().strip())
+        for name, control in (
+            ("voice/auto_insert", self.auto_insert), ("voice/hold", self.hold),
+            ("voice/send", self.send_audio), ("screen/send", self.send_screen),
+            ("screen/background", self.background), ("screen/voice", self.speak_guide),
+            ("screen/listen", self.auto_listen), ("screen/control", self.control),
+            ("screen/continuous", self.continuous),
+        ):
+            self.settings.setValue(name, control.isChecked())
         self.settings.sync()
         self.accept()

@@ -15,7 +15,7 @@ from threading import Event, Thread
 from time import monotonic
 
 from .actions import Kind, Review, Step, calculation, validate_address
-from .gemini import ProviderError
+from .transport import ProviderError
 from .windows_data import FocusedEditor
 
 

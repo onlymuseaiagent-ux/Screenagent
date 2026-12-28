@@ -6,7 +6,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from .actions import Kind, Review, Step, Takeover, plan, read_screen
 from .desktop import WindowsDesktop, input_stamp
-from .gemini import DEFAULT_MODEL, Gemini, ProviderError
+from .transport import ProviderError
 from .screen_view import capture
 from .session import Phase
 
@@ -16,12 +16,12 @@ class CommandRunner(QObject):
     finished = Signal(str)
     review_requested = Signal()
 
-    def __init__(self, parent, guide, jobs, settings, key):
+    def __init__(self, parent, guide, jobs, settings, choice):
         super().__init__(parent)
         self.guide = guide
         self.jobs = jobs
         self.settings = settings
-        self.key = key
+        self.choice = choice
         self.desktop = WindowsDesktop()
         self.phase = Phase.IDLE
         self.review: Review | None = None
@@ -208,10 +208,10 @@ class CommandRunner(QObject):
 
     def _cloud(self, label, work, complete) -> None:
         if not self.settings.value("screen/send", False, type=bool):
-            raise ProviderError("설정에서 Gemini 화면 전송을 켜세요.")
-        key, model = self.key(), self.settings.value("gemini/model", DEFAULT_MODEL)
+            raise ProviderError("설정에서 화면 전송을 켜세요.")
+        choice = self.choice()
         jpeg = self._snapshot().jpeg(1600)
-        self.jobs.start(label, lambda cancel: work(Gemini(key, model, cancel), jpeg), complete)
+        self.jobs.start(label, lambda cancel: work(choice.vision(cancel), jpeg), complete)
 
     def _request_plan(self) -> None:
         goal, history = self._goal, self.history.copy()
@@ -233,6 +233,8 @@ class CommandRunner(QObject):
 
     def _execute_next(self) -> None:
         step = self._steps[0]
+        if step.kind != Kind.READ and not self.settings.value("screen/control", True, type=bool):
+            raise ProviderError("읽기 전용입니다. 설정에서 Windows 앱 조작을 허용해야 합니다.")
         review = self.desktop.review(step)
         if review and review != self._approved:
             self.review = review

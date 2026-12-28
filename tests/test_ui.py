@@ -111,3 +111,49 @@ class ControlBarTests(TestCase):
         self.bar._receive_transcript(token, current, Transcript("취소", "취소"), "")
         self.assertEqual(self.bar.editor.insert.call_count, 2)
         self.assertEqual(self.bar.cleaned_text.toPlainText(), "오늘 할 일.")
+
+    def test_selected_screen_guidance_is_click_through_and_hides_on_speech(self):
+        import struct
+        from unittest.mock import Mock
+
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        from PySide6.QtTest import QTest
+        from screenagent.guide import Guidance, Mark
+        from screenagent.screen_view import CapturedScreen
+
+        image = QImage(300, 240, QImage.Format.Format_RGB32)
+        image.fill(0xFF142321)
+        geometry = self.app.primaryScreen().geometry().getRect()
+        frame = CapturedScreen(image, bytes(240), geometry)
+        guide_api = Mock()
+        guide_api.point.return_value = Guidance("저장 버튼입니다.", Mark(100, 100, 200, 200))
+        guide_api.observe.return_value = "테스트 화면"
+        self.enterContext(patch("screenagent.live_guide.capture", return_value=frame))
+        self.enterContext(patch("screenagent.live_guide.GeminiGuide", return_value=guide_api))
+        self.bar.gemini_key = "test_key_fixture"
+        self.bar.settings.setValue("screen/send", True)
+        self.bar.settings.setValue("screen/voice", False)
+        self.bar.settings.setValue("screen/listen", False)
+        self.bar.agent_mode.click()
+        self.bar.screen_button.click()
+        self.bar.command.setText("저장 버튼은 어디에 있어?")
+        self.bar.run_button.click()
+        overlay = self.bar.guide.overlay
+        for _ in range(30):
+            if overlay.isVisible():
+                break
+            QTest.qWait(30)
+        self.assertTrue(overlay.isVisible())
+        self.assertEqual(overlay.geometry().getRect(), geometry)
+        self.assertTrue(overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        self.assertEqual(overlay._timer.interval(), 30000)
+        self.assertIn("저장 버튼입니다.", self.bar.feedback.text())
+        self.assertFalse(overlay.grab().isNull())
+        guide_api.point.assert_called_once()
+
+        self.bar._listening = True
+        voiced = struct.pack("<h", 1800) * 320
+        self.bar._voice_samples(voiced * 3, 16000, 1)
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(self.bar.jobs.active("audio"))

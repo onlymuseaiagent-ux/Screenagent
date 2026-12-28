@@ -1,17 +1,16 @@
 """Bounded, in-memory PCM capture using Qt's existing microphone support."""
 
-import io
-import wave
-
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
 
 from .providers import AudioClip
+from .voice_gate import wav_clip
 
 
 class Microphone(QObject):
     limit_reached = Signal()
     failed = Signal(str)
+    samples = Signal(bytes, int, int)
     MAX_SECONDS = 60
 
     def __init__(self, parent=None) -> None:
@@ -24,12 +23,13 @@ class Microphone(QObject):
         self._timer = QTimer(self, singleShot=True)
         self._timer.timeout.connect(self.limit_reached)
         self._limit_queued = False
+        self._streaming = False
 
     @property
     def active(self) -> bool:
         return self._source is not None
 
-    def start(self) -> None:
+    def start(self, streaming: bool = False) -> None:
         if self.active:
             raise RuntimeError("마이크를 사용 중입니다.")
         device = QMediaDevices.defaultAudioInput()
@@ -50,6 +50,7 @@ class Microphone(QObject):
             raise RuntimeError("이 마이크의 녹음 형식을 사용할 수 없습니다.")
 
         self._format = result
+        self._streaming = streaming
         self._maximum = result.sampleRate() * result.bytesPerFrame() * self.MAX_SECONDS
         self._limit_queued = False
         source = QAudioSource(device, result, self)
@@ -60,12 +61,16 @@ class Microphone(QObject):
             raise RuntimeError("마이크를 열 수 없습니다. Windows의 마이크 권한을 확인하세요.")
         self._device.readyRead.connect(self._drain)
         source.stateChanged.connect(self._state_changed)
-        self._timer.start(self.MAX_SECONDS * 1000)
+        if not streaming:
+            self._timer.start(self.MAX_SECONDS * 1000)
 
     def _drain(self) -> None:
         if self._device is None:
             return
         chunk = self._device.readAll()
+        if self._streaming:
+            self.samples.emit(bytes(chunk), self._format.sampleRate(), self._format.channelCount())
+            return
         remaining = self._maximum - len(self._buffer)
         self._buffer.extend(bytes(chunk[:remaining]))
         if len(self._buffer) >= self._maximum and not self._limit_queued:
@@ -92,19 +97,14 @@ class Microphone(QObject):
         self.cancel()
         if len(pcm) < fmt.sampleRate() * fmt.bytesPerFrame() // 8:
             raise RuntimeError("녹음이 너무 짧습니다.")
-        output = io.BytesIO()
-        with wave.open(output, "wb") as wav:
-            wav.setnchannels(fmt.channelCount())
-            wav.setsampwidth(2)
-            wav.setframerate(fmt.sampleRate())
-            wav.writeframes(pcm)
-        return AudioClip(output.getvalue(), "audio/wav")
+        return wav_clip(pcm, fmt.sampleRate(), fmt.channelCount())
 
     def cancel(self) -> None:
         self._timer.stop()
         source, self._source = self._source, None
         self._device = None
         self._format = None
+        self._streaming = False
         self._buffer.clear()
         self._limit_queued = False
         if source is not None:

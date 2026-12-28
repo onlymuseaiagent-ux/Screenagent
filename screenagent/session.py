@@ -116,6 +116,15 @@ class Session:
         self.providers.voice.speak(self.feedback)
         return True
 
+    def complete_guide(self, request: AgentRequest, feedback: str) -> bool:
+        if not self.is_current(request):
+            return False
+        self._revision += 1
+        self._goal = ""
+        self.phase = Phase.IDLE
+        self.feedback = feedback
+        return True
+
     def _start_request(self) -> AgentRequest:
         self._revision += 1
         self.phase = Phase.WORKING

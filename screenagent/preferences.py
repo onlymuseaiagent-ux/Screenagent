@@ -2,6 +2,7 @@
 
 import sys
 
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout,
 )
@@ -48,7 +49,25 @@ class PreferencesDialog(QDialog):
         form.addRow("Gemini API 키", self.new_key)
         form.addRow("", self.persist)
         form.addRow("", self.erase)
-        self.form = form
+        self.display = QComboBox()
+        self.display.addItem("주 모니터", "")
+        for screen in QGuiApplication.screens():
+            bounds = screen.geometry()
+            self.display.addItem(f"{screen.name()} · {bounds.width()} × {bounds.height()}", screen.name())
+        selected = settings.value("screen/display", "")
+        if self.display.findData(selected) < 0:
+            self.display.addItem(f"연결 안 됨 · {selected}", selected)
+        self.display.setCurrentIndex(self.display.findData(selected))
+        self.send_screen = QCheckBox("관찰한 화면을 Gemini로 전송")
+        self.send_screen.setChecked(settings.value("screen/send", False, type=bool))
+        self.speak_guide = QCheckBox("화면 안내에 시스템 음성 사용")
+        self.speak_guide.setChecked(settings.value("screen/voice", True, type=bool))
+        self.auto_listen = QCheckBox("화면 관찰 중 음성 안내 요청 자동 감지")
+        self.auto_listen.setChecked(settings.value("screen/listen", True, type=bool))
+        form.addRow("관찰 모니터", self.display)
+        form.addRow("", self.send_screen)
+        form.addRow("", self.speak_guide)
+        form.addRow("", self.auto_listen)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.error)
@@ -82,5 +101,9 @@ class PreferencesDialog(QDialog):
         self.settings.setValue("voice/hold", self.hold.isChecked())
         self.settings.setValue("voice/send", self.send_audio.isChecked())
         self.settings.setValue("gemini/model", model)
+        self.settings.setValue("screen/display", self.display.currentData())
+        self.settings.setValue("screen/send", self.send_screen.isChecked())
+        self.settings.setValue("screen/voice", self.speak_guide.isChecked())
+        self.settings.setValue("screen/listen", self.auto_listen.isChecked())
         self.settings.sync()
         self.accept()

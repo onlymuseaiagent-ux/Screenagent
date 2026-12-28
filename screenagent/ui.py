@@ -21,11 +21,14 @@ from PySide6.QtWidgets import (
 
 from .audio import Microphone
 from .gemini import DEFAULT_MODEL, Gemini, ProviderError
+from .guide import Guidance
 from .jobs import Jobs
+from .live_guide import LiveGuide
 from .preferences import PreferencesDialog
-from .providers import Transcript
+from .providers import AudioClip, Transcript
 from .session import AgentRequest, Mode, Phase, Session
 from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP, KEYS, Modifier, Shortcut, ensure_distinct
+from .voice_gate import SpeechGate
 from .win_hotkeys import WindowsHotkeys
 from .windows_data import FocusedEditor, read_gemini_key
 
@@ -155,8 +158,12 @@ class ControlBar(QWidget):
         self.mic = Microphone(self)
         self.mic.limit_reached.connect(self._finish_capture)
         self.mic.failed.connect(self._mic_failed)
+        self.mic.samples.connect(self._voice_samples)
         self.jobs = Jobs(self._render, self)
         self._record_target = None
+        self._voice_goal = False
+        self._listening = False
+        self._speech_gate: SpeechGate | None = None
         self._insertion_armed = False
         self._hold_recording = False
         self._hold_delay = QTimer(self, singleShot=True, interval=225)
@@ -168,6 +175,8 @@ class ControlBar(QWidget):
             self.gemini_key = ""
             key_status = "저장된 Gemini 키를 읽을 수 없습니다. 설정에서 다시 연결하세요."
         self.session.feedback = key_status
+        self.guide = LiveGuide(self, app, self.settings, self.jobs, lambda: self.gemini_key,
+                               self._render, self._show_notice)
         self.dictation_key = load_shortcut(self.settings, "dictation", DEFAULT_DICTATION)
         self.stop_key = load_shortcut(self.settings, "stop", DEFAULT_STOP)
         try:
@@ -228,8 +237,17 @@ class ControlBar(QWidget):
         layout.addWidget(self.results)
 
         self.agent_controls = QWidget()
-        agent_row = QHBoxLayout(self.agent_controls)
-        agent_row.setContentsMargins(0, 0, 0, 0)
+        agent_layout = QVBoxLayout(self.agent_controls)
+        agent_layout.setContentsMargins(0, 0, 0, 0)
+        guide_row = QHBoxLayout()
+        self.screen_button = self._button("화면 관찰 시작", self._toggle_screen)
+        self.voice_goal_button = self._button("음성으로 요청", self._toggle_voice_goal)
+        guide_row.addWidget(self.screen_button)
+        guide_row.addWidget(self.voice_goal_button)
+        guide_row.addStretch()
+        agent_layout.addLayout(guide_row)
+        agent_row = QHBoxLayout()
+        agent_layout.addLayout(agent_row)
         self.command = QLineEdit()
         self.command.setPlaceholderText("예: 메모장에 오늘 할 일 정리해 줘")
         self.command.setAccessibleName("에이전트 명령")
@@ -241,6 +259,12 @@ class ControlBar(QWidget):
         self.pause_button = self._button("일시정지", self._pause_or_resume)
         agent_row.addWidget(self.pause_button)
         layout.addWidget(self.agent_controls)
+
+        self.screen_context = QLabel()
+        self.screen_context.setObjectName("hint")
+        self.screen_context.setWordWrap(True)
+        self.screen_context.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.screen_context)
 
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
@@ -316,10 +340,14 @@ class ControlBar(QWidget):
     def _select_mode(self, mode: Mode) -> None:
         if mode != self.session.mode:
             self._cancel_capture()
+            self.guide.stop()
         self.session.select(mode)
         self._render()
 
     def _toggle_dictation(self) -> None:
+        if self.session.mode == Mode.AGENT:
+            self._cancel_capture()
+            self.guide.stop()
         if self.settings.value("voice/provider", "demo") == "demo":
             self.session.toggle_dictation()
         elif self.mic.active:
@@ -371,6 +399,9 @@ class ControlBar(QWidget):
         self.session.begin_recording()
 
     def _finish_capture(self) -> None:
+        if self._voice_goal:
+            self._finish_voice_goal()
+            return
         if not self.mic.active or self.session.mode != Mode.DICTATION:
             return
         try:
@@ -428,28 +459,152 @@ class ControlBar(QWidget):
         self._hold_delay.stop()
         self._hold_recording = False
         self._record_target = None
+        self._voice_goal = False
+        self._listening = False
+        self._speech_gate = None
         self._insertion_armed = False
         self.mic.cancel()
         self.jobs.cancel("audio")
 
     def _stop(self) -> None:
         self._cancel_capture()
+        self.guide.stop()
         self.session.stop()
         self._render()
 
     def _start_agent(self) -> None:
+        if self._voice_goal or self.jobs.active("audio"):
+            return
         request = self.session.start_agent(self.command.text())
         if request is not None:
-            self._schedule_preview(request)
+            self._run_agent_request(request)
         self._render()
 
     def _pause_or_resume(self) -> None:
         if self.session.phase == Phase.PAUSED:
             request = self.session.resume()
             if request is not None:
-                self._schedule_preview(request)
+                self.guide.resume()
+                self._run_agent_request(request)
+                self._start_listener()
         else:
             self.session.pause()
+            if self.guide.active:
+                self.guide.pause()
+                self._stop_listener()
+        self._render()
+
+    def _run_agent_request(self, request: AgentRequest) -> None:
+        if self.guide.active:
+            self.session.feedback = "선택한 모니터에서 안내할 위치를 확인하는 중입니다."
+            self.guide.ask(request.goal, lambda result, error: self._receive_guidance(request, result, error))
+        else:
+            self._schedule_preview(request)
+
+    def _receive_guidance(self, request: AgentRequest, result: Guidance | None, error: str) -> bool:
+        accepted = self.session.complete_guide(request, error or (result.caption if result else "안내를 완료했습니다."))
+        self._render()
+        return accepted
+
+    def _show_notice(self, message: str) -> None:
+        if not self.guide.active:
+            self._stop_listener()
+        self.session.feedback = f"{self.session.feedback}\n{message}" if self.session.feedback else message
+        self._render()
+
+    def _toggle_screen(self) -> None:
+        if self.guide.active:
+            self._stop()
+        else:
+            self.session.select(Mode.AGENT)
+            try:
+                self.guide.start()
+                self.session.feedback = "선택한 모니터를 관찰 중입니다."
+                self._start_listener()
+            except RuntimeError as error:
+                self.session.feedback = str(error)
+            self._render()
+
+    def _toggle_voice_goal(self) -> None:
+        if self._voice_goal:
+            self._finish_voice_goal()
+            return
+        if not self.guide.active or self.session.phase != Phase.IDLE or self.jobs.active("audio"):
+            return
+        self.guide.clear_annotation()
+        if not self.settings.value("voice/send", False, type=bool):
+            self._show_notice("설정에서 Gemini 음성 전송을 켜세요.")
+            return
+        try:
+            Gemini(self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL))
+            self._stop_listener()
+            self.mic.start()
+        except RuntimeError as error:
+            self._show_notice(str(error))
+            return
+        self._voice_goal = True
+        self.session.feedback = "안내 요청을 말한 뒤 음성 요청 종료를 누르세요."
+        self._render()
+
+    def _finish_voice_goal(self) -> None:
+        if not self._voice_goal:
+            return
+        self._voice_goal = False
+        try:
+            clip = self.mic.finish()
+        except RuntimeError as error:
+            self._mic_failed(str(error))
+            return
+        self._send_voice_goal(clip)
+
+    def _start_listener(self) -> None:
+        if (not self.guide.active or self.mic.active
+                or not self.settings.value("screen/listen", True, type=bool)
+                or not self.settings.value("voice/send", False, type=bool)
+                or not self.settings.value("screen/send", False, type=bool)):
+            return
+        try:
+            self.mic.start(streaming=True)
+        except RuntimeError as error:
+            self._show_notice(str(error))
+            return
+        self._listening = True
+        self._speech_gate = None
+
+    def _stop_listener(self) -> None:
+        if self._listening:
+            self._listening = False
+            self._speech_gate = None
+            self.mic.cancel()
+
+    def _voice_samples(self, samples: bytes, rate: int, channels: int) -> None:
+        if not self._listening or not self.guide.active:
+            return
+        if self.session.phase != Phase.IDLE or self.jobs.active("audio") or self.guide.voice.speaking():
+            if self._speech_gate is not None:
+                self._speech_gate.reset()
+            return
+        if self._speech_gate is None:
+            self._speech_gate = SpeechGate(rate, channels)
+        began, clip = self._speech_gate.feed(samples)
+        if began:
+            self.guide.clear_annotation()
+        if clip is not None:
+            self._send_voice_goal(clip)
+
+    def _send_voice_goal(self, clip: AudioClip) -> None:
+        key, model = self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL)
+        self.session.feedback = "말한 안내 요청을 인식하는 중입니다."
+
+        def receive(result, error):
+            if error or not result or not result.cleaned:
+                self._show_notice(error or "인식할 음성이 없습니다.")
+            elif self.session.mode == Mode.AGENT and self.guide.active:
+                self.command.setText(result.cleaned)
+                self._start_agent()
+            self._start_listener()
+
+        self.jobs.start("audio", lambda cancel: Gemini(key, model, cancel).transcribe(clip), receive)
         self._render()
 
     def _schedule_preview(self, request: AgentRequest) -> None:
@@ -478,10 +633,29 @@ class ControlBar(QWidget):
         )
         self.dictation_button.setEnabled(phase != Phase.WORKING)
         self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
-        mic = "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
-        sending = "Gemini 음성 전송 요청 중" if self.jobs.active("audio") else "외부 전송 없음"
-        self.privacy.setText(f"{mic} · 화면 수집 꺼짐 · {sending}")
-        self.run_button.setEnabled(phase == Phase.IDLE)
+        mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
+        sends = []
+        if self.jobs.active("audio"):
+            sends.append("Gemini 음성")
+        if self.jobs.active("guide") or self.jobs.active("screen"):
+            sends.append("Gemini 화면")
+        sending = " · ".join(sends) + " 전송 요청 중" if sends else "외부 전송 없음"
+        screen_status = "화면 관찰 중" if self.guide.capturing else (
+            "화면 관찰 대기" if self.guide.active else "화면 수집 꺼짐"
+        )
+        self.privacy.setText(f"{mic} · {screen_status} · {sending} · 저장 안 함")
+        self.screen_button.setText("화면 관찰 종료" if self.guide.active else "화면 관찰 시작")
+        self.screen_button.setEnabled(self.guide.active or phase == Phase.IDLE)
+        self.voice_goal_button.setText("음성 요청 종료" if self._voice_goal else "음성으로 요청")
+        self.voice_goal_button.setEnabled(self.guide.active and phase == Phase.IDLE and not self.jobs.active("audio"))
+        self.run_button.setText("위치 안내" if self.guide.active else "실행 예시")
+        self.command.setPlaceholderText(
+            "예: 저장 버튼이 어디 있어?" if self.guide.active else "예: 메모장에 오늘 할 일 정리해 줘"
+        )
+        self.run_button.setEnabled(phase == Phase.IDLE and not self._voice_goal and not self.jobs.active("audio"))
+        context = self.guide.error or self.guide.context
+        self.screen_context.setText(context)
+        self.screen_context.setVisible(agent and bool(context))
         self.pause_button.setEnabled(phase in (Phase.WORKING, Phase.PAUSED))
         self.pause_button.setText("재개" if phase == Phase.PAUSED else "일시정지")
         self.feedback.setText(self.session.feedback)
@@ -489,6 +663,7 @@ class ControlBar(QWidget):
 
     def closeEvent(self, event) -> None:
         self._cancel_capture()
+        self.guide.stop()
         self.jobs.close()
         self.session.stop()
         if self.hotkeys is not None:

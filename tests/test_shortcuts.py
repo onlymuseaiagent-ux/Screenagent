@@ -51,5 +51,25 @@ class ShortcutTests(unittest.TestCase):
         self.assertEqual(Shortcut("Space", Modifier.CTRL).label, "Ctrl+Space")
 
 
+class HoldShortcutTests(unittest.TestCase):
+    def test_hold_ends_when_the_required_modifier_is_released(self):
+        from screenagent.shortcuts import HoldTracker
+
+        tracker = HoldTracker(Shortcut("Space", Modifier.CTRL))
+        self.assertIsNone(tracker.key_event(0xA2, True))
+        self.assertTrue(tracker.key_event(KEYS["Space"], True))
+        self.assertIsNone(tracker.key_event(KEYS["Space"], True))
+        self.assertFalse(tracker.key_event(0xA2, False))
+        self.assertIsNone(tracker.key_event(KEYS["Space"], False))
+
+    def test_using_a_solo_modifier_in_a_chord_cancels_the_hold(self):
+        from screenagent.shortcuts import HoldTracker
+
+        tracker = HoldTracker(Shortcut("Ctrl"))
+        self.assertTrue(tracker.key_event(0xA2, True))
+        self.assertFalse(tracker.key_event(ord("C"), True))
+        self.assertIsNone(tracker.key_event(0xA2, False))
+
+
 if __name__ == "__main__":
     unittest.main()

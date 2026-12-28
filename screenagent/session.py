@@ -13,7 +13,7 @@ class Mode(StrEnum):
 
 class Phase(StrEnum):
     IDLE = "대기"
-    RECORDING = "녹음 예시"
+    RECORDING = "녹음 중"
     WORKING = "처리 중"
     PAUSED = "일시정지"
 
@@ -51,6 +51,25 @@ class Session:
         else:
             self.phase = Phase.RECORDING
             self.feedback = "단축키를 다시 누르거나 종료 버튼으로 결과를 확인하세요."
+
+    def begin_recording(self) -> None:
+        self.select(Mode.DICTATION)
+        self._revision += 1
+        self.phase = Phase.RECORDING
+        self.feedback = "음성을 녹음하는 중입니다."
+
+    def end_recording(self) -> int:
+        self.phase = Phase.WORKING
+        self.feedback = "음성을 텍스트로 변환하는 중입니다."
+        return self._revision
+
+    def complete_dictation(self, revision: int, feedback: str) -> bool:
+        if self.mode != Mode.DICTATION or self.phase != Phase.WORKING or revision != self._revision:
+            return False
+        self._revision += 1
+        self.phase = Phase.IDLE
+        self.feedback = feedback
+        return True
 
     def start_agent(self, goal: str) -> AgentRequest | None:
         goal = goal.strip()

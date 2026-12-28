@@ -8,7 +8,7 @@ from ctypes import wintypes
 
 from PySide6.QtCore import QAbstractNativeEventFilter
 
-from .shortcuts import Shortcut, TapTracker
+from .shortcuts import HoldTracker, Shortcut, TapTracker
 
 WM_HOTKEY = 0x0312
 WM_SOLO_TAP = 0x8000 + 0x5A
@@ -38,6 +38,7 @@ class WindowsHotkeys(QAbstractNativeEventFilter):
         self._next_id = 0x100
         self._hook = None
         self._tracker = TapTracker({})
+        self._hold: tuple[HoldTracker, int, int] | None = None
         self._user32 = None
         if sys.platform == "win32":
             self._load_windows_api()
@@ -73,7 +74,10 @@ class WindowsHotkeys(QAbstractNativeEventFilter):
         self._module = kernel32.GetModuleHandleW(None)
         self._hook_proc = hook_proc(self._keyboard_hook)
 
-    def configure(self, bindings: list[tuple[Shortcut, Callable[[], None]]]) -> list[str]:
+    def configure(
+        self, bindings: list[tuple[Shortcut, Callable[[], None]]],
+        hold: tuple[Shortcut, Callable[[], None], Callable[[], None]] | None = None,
+    ) -> list[str]:
         self.clear()
         if self._user32 is None:
             return ["전역 단축키는 Windows에서만 작동합니다. 이 창의 버튼을 사용할 수 있습니다."]
@@ -94,7 +98,13 @@ class WindowsHotkeys(QAbstractNativeEventFilter):
                 continue
             self._callbacks[token] = callback
 
-        if solo:
+        if hold:
+            binding, pressed, released = hold
+            start, end = self._next_id, self._next_id + 1
+            self._next_id += 2
+            self._callbacks.update({start: pressed, end: released})
+            self._hold = HoldTracker(binding), start, end
+        if solo or hold:
             self._tracker = TapTracker(solo)
             self._hook = self._user32.SetWindowsHookExW(
                 WH_KEYBOARD_LL, self._hook_proc, self._module, 0
@@ -102,11 +112,17 @@ class WindowsHotkeys(QAbstractNativeEventFilter):
             if not self._hook:
                 for token in solo:
                     self._callbacks.pop(token, None)
-                issues.append("단독 키 등록 실패 · 조합키를 선택하거나 화면 버튼을 사용하세요.")
+                if self._hold is not None:
+                    _, start, end = self._hold
+                    self._callbacks.pop(start, None)
+                    self._callbacks.pop(end, None)
+                    self._hold = None
+                issues.append("단독 키 또는 누르고 있기 등록 실패 · 조합키 토글이나 화면 버튼을 사용하세요.")
         return issues
 
     def clear(self) -> None:
         self._callbacks.clear()
+        self._hold = None
         if self._user32 is None:
             return
         if self._hook:
@@ -134,9 +150,15 @@ class WindowsHotkeys(QAbstractNativeEventFilter):
         if code >= 0 and event_type in KEY_DOWN_MESSAGES + KEY_UP_MESSAGES:
             event = ctypes.cast(address, ctypes.POINTER(KeyEvent)).contents
             if not event.flags & LLKHF_INJECTED:
+                down = event_type in KEY_DOWN_MESSAGES
                 token = self._tracker.key_event(
-                    event.vkCode, event_type in KEY_DOWN_MESSAGES, time.monotonic()
+                    event.vkCode, down, time.monotonic()
                 )
                 if token is not None:
                     self._user32.PostMessageW(self.window, WM_SOLO_TAP, token, 0)
+                if self._hold:
+                    hold, start, end = self._hold
+                    transition = hold.key_event(event.vkCode, down)
+                    if transition is not None:
+                        self._user32.PostMessageW(self.window, WM_SOLO_TAP, start if transition else end, 0)
         return self._user32.CallNextHookEx(None, code, event_type, address)

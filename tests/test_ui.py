@@ -80,3 +80,34 @@ class ControlBarTests(TestCase):
         another_bar = ControlBar(self.app)
         self.addCleanup(another_bar.close)
         self.assertEqual(another_bar.dictation_key, Shortcut("Space", taps=2))
+
+    def test_real_dictation_routes_only_to_the_requested_edit_target(self):
+        from unittest.mock import Mock
+
+        from screenagent.providers import Transcript
+
+        self.bar.settings.setValue("voice/provider", "gemini")
+        self.bar.editor = Mock()
+        original = object()
+        self.bar.editor.insert.return_value = False
+        self.bar.session.begin_recording()
+        token = self.bar.session.end_recording()
+        self.bar._receive_transcript(token, original, Transcript("음 오늘", "오늘."), "")
+        self.bar.editor.insert.assert_called_once_with(original, "오늘.")
+        self.assertEqual(self.bar.raw_text.toPlainText(), "음 오늘")
+        self.assertEqual(self.bar.cleaned_text.toPlainText(), "오늘.")
+
+        self.bar.cleaned_text.setPlainText("오늘 할 일.")
+        self.bar._arm_insertion()
+        current = object()
+        self.bar.editor.current.return_value = current
+        self.bar.editor.insert.return_value = True
+        self.bar._dictation_hotkey()
+        self.bar.editor.insert.assert_called_with(current, "오늘 할 일.")
+
+        self.bar.session.begin_recording()
+        token = self.bar.session.end_recording()
+        self.bar._stop()
+        self.bar._receive_transcript(token, current, Transcript("취소", "취소"), "")
+        self.assertEqual(self.bar.editor.insert.call_count, 2)
+        self.assertEqual(self.bar.cleaned_text.toPlainText(), "오늘 할 일.")

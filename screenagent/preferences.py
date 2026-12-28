@@ -1,0 +1,86 @@
+"""Capture and provider preferences. Credentials are handled separately."""
+
+import sys
+
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout,
+)
+
+from .gemini import DEFAULT_MODEL, Gemini, ProviderError, configured_model
+from .windows_data import store_gemini_key
+
+
+class PreferencesDialog(QDialog):
+    def __init__(self, parent, settings, key: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Screenagent 설정")
+        self.settings = settings
+        self.current_key = key
+        self.key = key
+        self.provider = QComboBox()
+        self.provider.addItem("오프라인 예시", "demo")
+        self.provider.addItem("Gemini 음성 인식", "gemini")
+        index = self.provider.findData(settings.value("voice/provider", "demo"))
+        self.provider.setCurrentIndex(max(0, index))
+        self.auto_insert = QCheckBox("처음 입력란이 그대로 열려 있으면 자동 삽입")
+        self.auto_insert.setChecked(settings.value("voice/auto_insert", True, type=bool))
+        self.hold = QCheckBox("키를 누르는 동안 녹음")
+        self.hold.setChecked(settings.value("voice/hold", False, type=bool))
+        self.send_audio = QCheckBox("녹음이 끝나면 음성을 Gemini로 전송")
+        self.send_audio.setChecked(settings.value("voice/send", False, type=bool))
+        self.model = QLineEdit(str(settings.value("gemini/model", DEFAULT_MODEL)))
+        self.new_key = QLineEdit()
+        self.new_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new_key.setPlaceholderText("연결된 키 있음 · 새 키만 입력" if key else "API 키 입력")
+        self.persist = QCheckBox("새 키를 Windows 자격 증명 저장소에 보관")
+        self.persist.setEnabled(sys.platform == "win32")
+        self.erase = QCheckBox("연결된 키 삭제")
+        self.erase.setEnabled(bool(key))
+        self.error = QLabel()
+        self.error.setObjectName("warning")
+        self.error.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("음성 인식", self.provider)
+        form.addRow("", self.auto_insert)
+        form.addRow("", self.hold)
+        form.addRow("", self.send_audio)
+        form.addRow("Gemini 모델 ID", self.model)
+        form.addRow("Gemini API 키", self.new_key)
+        form.addRow("", self.persist)
+        form.addRow("", self.erase)
+        self.form = form
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox()
+        buttons.addButton("저장", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _save(self) -> None:
+        added_key = self.new_key.text().strip()
+        try:
+            model = configured_model(self.model.text())
+            if self.erase.isChecked() and added_key:
+                raise ProviderError("키를 교체하려면 새 키를 입력하고 삭제 선택을 해제하세요.")
+            if added_key:
+                Gemini(added_key, model)
+                if self.persist.isChecked():
+                    store_gemini_key(added_key)
+            if self.erase.isChecked() and sys.platform == "win32":
+                store_gemini_key("")
+        except (ProviderError, RuntimeError) as error:
+            self.error.setText(str(error))
+            return
+        self.key = "" if self.erase.isChecked() else added_key or self.current_key
+        if self.key != self.current_key:
+            self.new_key.clear()
+        self.settings.setValue("voice/provider", self.provider.currentData())
+        self.settings.setValue("voice/auto_insert", self.auto_insert.isChecked())
+        self.settings.setValue("voice/hold", self.hold.isChecked())
+        self.settings.setValue("voice/send", self.send_audio.isChecked())
+        self.settings.setValue("gemini/model", model)
+        self.settings.sync()
+        self.accept()

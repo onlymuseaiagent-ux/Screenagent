@@ -21,6 +21,11 @@ KEYS = {
 }
 SOLO_KEYS = {"Space", "Caps Lock", "Shift", "Ctrl"}
 SIDE_KEYS = {0xA0: 0x10, 0xA1: 0x10, 0xA2: 0x11, 0xA3: 0x11}
+_MODIFIER_KEYS = {
+    0x10: Modifier.SHIFT, 0xA0: Modifier.SHIFT, 0xA1: Modifier.SHIFT,
+    0x11: Modifier.CTRL, 0xA2: Modifier.CTRL, 0xA3: Modifier.CTRL,
+    0x12: Modifier.ALT, 0xA4: Modifier.ALT, 0xA5: Modifier.ALT,
+}
 
 
 @dataclass(frozen=True)
@@ -108,3 +113,41 @@ class TapTracker:
             return token
         self._pending = (canonical, now)
         return None
+
+
+class HoldTracker:
+    def __init__(self, binding: Shortcut) -> None:
+        self._binding = binding
+        self._held: set[int] = set()
+        self._trigger: int | None = None
+
+    def key_event(self, key: int, down: bool) -> bool | None:
+        if not down:
+            self._held.discard(key)
+            if self._trigger == key or (
+                self._trigger is not None and self._modifiers(self._trigger) != self._binding.modifiers
+            ):
+                self._trigger = None
+                return False
+            return None
+        if key in self._held:
+            return None
+        canonical = SIDE_KEYS.get(key, key)
+        if self._trigger is not None:
+            self._trigger = None
+            self._held.add(key)
+            return False
+        self._held.add(key)
+        if (canonical == self._binding.virtual_key
+                and self._modifiers(key) == self._binding.modifiers
+                and all(other in _MODIFIER_KEYS for other in self._held if other != key)):
+            self._trigger = key
+            return True
+        return None
+
+    def _modifiers(self, trigger: int) -> Modifier:
+        result = Modifier.NONE
+        for key in self._held:
+            if key != trigger:
+                result |= _MODIFIER_KEYS.get(key, Modifier.NONE)
+        return result

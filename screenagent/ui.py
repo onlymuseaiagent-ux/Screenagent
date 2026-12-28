@@ -13,14 +13,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from .audio import Microphone
+from .gemini import DEFAULT_MODEL, Gemini, ProviderError
+from .jobs import Jobs
+from .preferences import PreferencesDialog
+from .providers import Transcript
 from .session import AgentRequest, Mode, Phase, Session
 from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP, KEYS, Modifier, Shortcut, ensure_distinct
 from .win_hotkeys import WindowsHotkeys
+from .windows_data import FocusedEditor, read_gemini_key
 
 STYLE = """
 QWidget { background: #142321; color: #eef7f3; font-size: 13px; }
@@ -144,6 +151,23 @@ class ControlBar(QWidget):
         self.app = app
         self.session = Session()
         self.settings = QSettings("Screenagent", "Screenagent")
+        self.editor = FocusedEditor()
+        self.mic = Microphone(self)
+        self.mic.limit_reached.connect(self._finish_capture)
+        self.mic.failed.connect(self._mic_failed)
+        self.jobs = Jobs(self._render, self)
+        self._record_target = None
+        self._insertion_armed = False
+        self._hold_recording = False
+        self._hold_delay = QTimer(self, singleShot=True, interval=225)
+        self._hold_delay.timeout.connect(self._begin_hold)
+        key_status = ""
+        try:
+            self.gemini_key = read_gemini_key()
+        except (RuntimeError, UnicodeError):
+            self.gemini_key = ""
+            key_status = "저장된 Gemini 키를 읽을 수 없습니다. 설정에서 다시 연결하세요."
+        self.session.feedback = key_status
         self.dictation_key = load_shortcut(self.settings, "dictation", DEFAULT_DICTATION)
         self.stop_key = load_shortcut(self.settings, "stop", DEFAULT_STOP)
         try:
@@ -168,6 +192,7 @@ class ControlBar(QWidget):
         self.phase.setObjectName("phase")
         header.addWidget(self.phase)
         header.addWidget(self._button("단축키 설정", self._edit_shortcuts))
+        header.addWidget(self._button("설정", self._edit_preferences))
         layout.addLayout(header)
 
         modes = QHBoxLayout()
@@ -189,6 +214,18 @@ class ControlBar(QWidget):
         self.dictation_button = self._button("받아쓰기 예시 시작", self._toggle_dictation)
         self.dictation_button.setObjectName("primary")
         layout.addWidget(self.dictation_button)
+
+        self.results = QWidget()
+        results_layout = QFormLayout(self.results)
+        results_layout.setContentsMargins(0, 0, 0, 0)
+        self.raw_text = QPlainTextEdit(readOnly=True)
+        self.cleaned_text = QPlainTextEdit()
+        for editor in (self.raw_text, self.cleaned_text):
+            editor.setFixedHeight(64)
+        results_layout.addRow("원문", self.raw_text)
+        results_layout.addRow("정리 결과", self.cleaned_text)
+        results_layout.addRow("", self._button("다음 단축키로 삽입", self._arm_insertion))
+        layout.addWidget(self.results)
 
         self.agent_controls = QWidget()
         agent_row = QHBoxLayout(self.agent_controls)
@@ -228,18 +265,26 @@ class ControlBar(QWidget):
         self._apply_shortcuts()
 
     def _apply_shortcuts(self) -> None:
+        hold = self.settings.value("voice/hold", False, type=bool)
         self.shortcut_hint.setText(
-            f"받아쓰기  {self.dictation_key.label}    ·    즉시 중단  {self.stop_key.label}"
+            f"받아쓰기  {self._dictation_label()}    ·    즉시 중단  {self.stop_key.label}"
         )
         self.stop_button.setToolTip(self.stop_key.label)
         if self.hotkeys is not None:
-            issues = self.hotkeys.configure([
-                (self.dictation_key, self._toggle_dictation), (self.stop_key, self._stop)
-            ])
+            bindings = [(self.stop_key, self._stop)]
+            hold_binding = None
+            if hold:
+                hold_binding = (self.dictation_key, self._hold_delay.start, self._end_hold)
+            else:
+                bindings.append((self.dictation_key, self._dictation_hotkey))
+            issues = self.hotkeys.configure(bindings, hold_binding)
             self.shortcut_issue.setText("\n".join(issues))
             self.shortcut_issue.setVisible(bool(issues))
 
     def _edit_shortcuts(self) -> None:
+        self._hold_delay.stop()
+        if self._hold_recording:
+            self._end_hold()
         dialog = ShortcutDialog(self, self.dictation_key, self.stop_key)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -248,6 +293,14 @@ class ControlBar(QWidget):
         save_shortcut(self.settings, "stop", self.stop_key)
         self.settings.sync()
         self._apply_shortcuts()
+
+    def _edit_preferences(self) -> None:
+        self._stop()
+        dialog = PreferencesDialog(self, self.settings, self.gemini_key)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.gemini_key = dialog.key
+            self._apply_shortcuts()
+        self._render()
 
     def _mode_button(self, mode: Mode) -> QPushButton:
         button = self._button(mode.value, lambda: self._select_mode(mode))
@@ -261,14 +314,126 @@ class ControlBar(QWidget):
         return button
 
     def _select_mode(self, mode: Mode) -> None:
+        if mode != self.session.mode:
+            self._cancel_capture()
         self.session.select(mode)
         self._render()
 
     def _toggle_dictation(self) -> None:
-        self.session.toggle_dictation()
+        if self.settings.value("voice/provider", "demo") == "demo":
+            self.session.toggle_dictation()
+        elif self.mic.active:
+            self._finish_capture()
+        else:
+            self._begin_capture()
         self._render()
 
+    def _dictation_label(self) -> str:
+        if self.settings.value("voice/hold", False, type=bool):
+            return f"{self.dictation_key.label.removesuffix(' 두 번')} 길게 누르기"
+        return self.dictation_key.label
+
+    def _dictation_hotkey(self) -> None:
+        if self._insertion_armed:
+            self._try_armed_insertion()
+        else:
+            self._toggle_dictation()
+
+    def _begin_hold(self) -> None:
+        if self._insertion_armed:
+            self._try_armed_insertion()
+            return
+        if self.session.phase != Phase.RECORDING:
+            self._toggle_dictation()
+            self._hold_recording = self.session.phase == Phase.RECORDING
+
+    def _end_hold(self) -> None:
+        self._hold_delay.stop()
+        if self._hold_recording and self.session.phase == Phase.RECORDING:
+            self._toggle_dictation()
+        self._hold_recording = False
+
+    def _begin_capture(self) -> None:
+        self.session.select(Mode.DICTATION)
+        if self.session.phase == Phase.WORKING or self.jobs.active("audio"):
+            return
+        if not self.settings.value("voice/send", False, type=bool):
+            self.session.feedback = "설정에서 Gemini 음성 전송을 켜세요."
+            return
+        try:
+            Gemini(self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL))
+            self._record_target = self.editor.current()
+            self.mic.start()
+        except (ProviderError, RuntimeError) as error:
+            self.session.feedback = str(error)
+            return
+        self._insertion_armed = False
+        self.session.begin_recording()
+
+    def _finish_capture(self) -> None:
+        if not self.mic.active or self.session.mode != Mode.DICTATION:
+            return
+        try:
+            clip = self.mic.finish()
+        except RuntimeError as error:
+            self._mic_failed(str(error))
+            return
+        revision = self.session.end_recording()
+        target = self._record_target
+        self._record_target = None
+        key, model = self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL)
+        self.jobs.start(
+            "audio", lambda cancel: Gemini(key, model, cancel).transcribe(clip),
+            lambda result, error: self._receive_transcript(revision, target, result, error),
+        )
+        self._render()
+
+    def _receive_transcript(self, revision, target, result: Transcript | None, error: str) -> None:
+        if not self.session.complete_dictation(revision, error or "받아쓰기를 완료했습니다."):
+            return
+        if result is not None and result.cleaned:
+            self.raw_text.setPlainText(result.raw)
+            self.cleaned_text.setPlainText(result.cleaned)
+            if self.settings.value("voice/auto_insert", True, type=bool) and self.editor.insert(target, result.cleaned):
+                self.session.feedback = "받아쓴 내용을 입력했습니다. 아래에서 원문을 확인할 수 있습니다."
+            else:
+                self.session.feedback = "결과를 확인하고 삽입하려면 아래 버튼을 사용하세요."
+        elif not error:
+            self.session.feedback = "인식할 음성을 찾지 못했습니다."
+        self._render()
+
+    def _arm_insertion(self) -> None:
+        if self.session.phase != Phase.IDLE or not self.cleaned_text.toPlainText().strip():
+            return
+        self._insertion_armed = True
+        self.session.feedback = f"입력란에 포커스를 둔 뒤 {self._dictation_label()} 단축키를 사용하세요."
+        self._render()
+
+    def _try_armed_insertion(self) -> None:
+        self._insertion_armed = False
+        edited = self.cleaned_text.toPlainText()
+        if self.editor.insert(self.editor.current(), edited):
+            self.session.feedback = "수정한 내용을 입력했습니다."
+        else:
+            self.session.feedback = "현재 입력란에 삽입할 수 없습니다. 정리 결과를 복사할 수 있습니다."
+        self._render()
+
+    def _mic_failed(self, error: str) -> None:
+        self._cancel_capture()
+        self.session.stop()
+        self.session.feedback = error
+        self._render()
+
+    def _cancel_capture(self) -> None:
+        self._hold_delay.stop()
+        self._hold_recording = False
+        self._record_target = None
+        self._insertion_armed = False
+        self.mic.cancel()
+        self.jobs.cancel("audio")
+
     def _stop(self) -> None:
+        self._cancel_capture()
         self.session.stop()
         self._render()
 
@@ -306,9 +471,16 @@ class ControlBar(QWidget):
         self.dictation_mode.setChecked(not agent)
         self.agent_controls.setVisible(agent)
         self.dictation_button.setVisible(not agent)
+        demo = self.settings.value("voice/provider", "demo") == "demo"
+        prefix = "받아쓰기 예시" if demo else "녹음"
         self.dictation_button.setText(
-            "받아쓰기 예시 종료" if phase == Phase.RECORDING else "받아쓰기 예시 시작"
+            f"{prefix} 종료" if phase == Phase.RECORDING else f"{prefix} 시작"
         )
+        self.dictation_button.setEnabled(phase != Phase.WORKING)
+        self.results.setVisible(not agent and bool(self.cleaned_text.toPlainText()))
+        mic = "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
+        sending = "Gemini 음성 전송 요청 중" if self.jobs.active("audio") else "외부 전송 없음"
+        self.privacy.setText(f"{mic} · 화면 수집 꺼짐 · {sending}")
         self.run_button.setEnabled(phase == Phase.IDLE)
         self.pause_button.setEnabled(phase in (Phase.WORKING, Phase.PAUSED))
         self.pause_button.setText("재개" if phase == Phase.PAUSED else "일시정지")
@@ -316,6 +488,8 @@ class ControlBar(QWidget):
         self.feedback.setVisible(bool(self.session.feedback))
 
     def closeEvent(self, event) -> None:
+        self._cancel_capture()
+        self.jobs.close()
         self.session.stop()
         if self.hotkeys is not None:
             self.hotkeys.clear()

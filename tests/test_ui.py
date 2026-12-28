@@ -205,3 +205,111 @@ class ControlBarTests(TestCase):
             for y in range(50, 70):
                 image.setPixel(x, y, 0xff000000)
         self.assertTrue(scene_changed(before, frame.patch(mark)))
+
+    def _execution_mode(self, steps):
+        from unittest.mock import Mock
+        from PySide6.QtGui import QImage
+        from screenagent.screen_view import CapturedScreen
+
+        self.bar.gemini_key = "test_key_fixture"
+        self.bar.settings.setValue("screen/send", True)
+        self.bar.settings.setValue("screen/voice", False)
+        self.bar.settings.setValue("screen/listen", False)
+        image = QImage(300, 240, QImage.Format.Format_RGB32)
+        image.fill(0xff142321)
+        geometry = self.app.primaryScreen().geometry().getRect()
+        frame = CapturedScreen(image, bytes(240), geometry)
+        self.enterContext(patch("screenagent.live_guide.capture", return_value=frame))
+        self.enterContext(patch("screenagent.runner.capture", return_value=frame))
+        self.enterContext(patch("screenagent.live_guide.GeminiGuide.observe", return_value="sample"))
+        planner = self.enterContext(patch("screenagent.runner.plan", return_value=steps))
+        self.enterContext(patch("screenagent.runner.input_stamp", return_value=42))
+        self.bar.agent_mode.click()
+        self.bar.intent.setCurrentIndex(self.bar.intent.findData("execute"))
+        self.bar.screen_button.click()
+        driver = self.bar.runner.desktop
+        driver.perform = Mock(side_effect=lambda step, *_: step.label + " 확인")
+        self.bar.command.setText("명령")
+        self.bar.run_button.click()
+        return planner, driver
+
+    def _wait_for(self, condition):
+        from PySide6.QtTest import QTest
+
+        for _ in range(150):
+            if condition():
+                return
+            QTest.qWait(25)
+        self.fail("시간 초과 · " + self.bar.feedback.text())
+
+    def test_execution_replans_only_remaining_work(self):
+        from screenagent.actions import Kind, Step
+
+        planner, driver = self._execution_mode([Step(Kind.NOTE), Step(Kind.APPEND, "old")])
+        self._wait_for(lambda: bool(self.bar.runner.history))
+        planner.return_value = [Step(Kind.APPEND, "new")]
+        self.bar.command.setText("대신 new를 써줘")
+        self.bar.run_button.click()
+        self._wait_for(lambda: not self.bar.runner.busy)
+        self.assertEqual([call.args[0].value for call in driver.perform.call_args_list], ["", "new"])
+        self.assertIn("빈 메모장 열기 확인", planner.call_args.args[2])
+        self.assertIn("2. 메모장에 추가 확인", self.bar.log.toPlainText())
+
+    def test_review_rejection_and_changed_target_block_dispatch(self):
+        from screenagent.actions import Kind, Step, Review
+
+        _, driver = self._execution_mode([Step(Kind.EDGE, "https://example.org/")])
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        self.assertIn("https://example.org/", self.bar.details.toPlainText())
+        self.bar.reject.click()
+        driver.perform.assert_not_called()
+        self.bar.run_button.click()
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        driver.review = lambda step: Review("open", "Edge", "https://example.com/")
+        self.bar.allow.click()
+        self.assertIn("달라져", self.bar.feedback.text())
+        driver.perform.assert_not_called()
+
+    def test_approved_step_executes_once_and_stale_approval_has_no_effect(self):
+        from screenagent.actions import Kind, Step
+
+        _, driver = self._execution_mode([Step(Kind.EDGE, "https://example.org/")])
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        review = self.bar.runner.review
+        self.bar.allow.click()
+        self.bar.runner.decide(review, True)
+        self._wait_for(lambda: not self.bar.runner.busy)
+        driver.perform.assert_called_once()
+        self.assertIs(driver.perform.call_args.args[3], review)
+
+    def test_approval_practice_changes_cancel_and_never_execute(self):
+        perform = self.enterContext(patch("screenagent.runner.WindowsDesktop.perform"))
+        self.bar.settings.setValue("screen/voice", False)
+        self.bar.agent_mode.click()
+        self.bar.intent.setCurrentIndex(self.bar.intent.findData("practice"))
+        self.bar.run_button.click()
+        self.assertTrue(self.bar.review_panel.isVisible())
+        self.bar.scenarios.setCurrentIndex(2)
+        self.assertFalse(self.bar.review_panel.isVisible())
+        self.bar.run_button.click()
+        self.assertIn("12,000원", self.bar.details.toPlainText())
+        self.bar.allow.click()
+        self.assertIn("연습 완료", self.bar.feedback.text())
+        perform.assert_not_called()
+
+    def test_paused_and_stopped_plan_cannot_execute(self):
+        from PySide6.QtTest import QTest
+        from screenagent.actions import Kind, Step
+        from screenagent.session import Phase
+
+        planner, driver = self._execution_mode([Step(Kind.NOTE)])
+        self._wait_for(lambda: planner.called)
+        self.bar.pause_button.click()
+        self.assertEqual(self.bar.runner.phase, Phase.PAUSED)
+        QTest.qWait(600)
+        driver.perform.assert_not_called()
+        self.bar.pause_button.click()
+        self.bar.stop_button.click()
+        QTest.qWait(600)
+        driver.perform.assert_not_called()
+        self.assertFalse(self.bar.guide.active)

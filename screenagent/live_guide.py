@@ -98,6 +98,17 @@ class LiveGuide(QObject):
     def resume(self) -> None:
         self._paused = False
 
+    def executing(self, active: bool) -> None:
+        if not self.active:
+            return
+        self._goal_busy = active
+        if active:
+            self.jobs.cancel("screen")
+            self._timer.start(100)
+        else:
+            self._rate.finish_goal(monotonic())
+            self._timer.start(250)
+
     def ask(self, goal: str, complete: Callable[[Guidance | None, str], bool]) -> None:
         self.clear_annotation()
         if not self.active or self._paused or not self.settings.value("screen/send", False, type=bool):

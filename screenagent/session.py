@@ -16,6 +16,7 @@ class Phase(StrEnum):
     RECORDING = "녹음 중"
     WORKING = "처리 중"
     PAUSED = "일시정지"
+    REVIEW = "승인 대기"
 
 
 @dataclass(frozen=True)

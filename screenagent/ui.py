@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .actions import Review, control_word
+from .runner import CommandRunner
 from .audio import Microphone
 from .gemini import DEFAULT_MODEL, Gemini, ProviderError
 from .guide import Guidance
@@ -178,6 +180,11 @@ class ControlBar(QWidget):
         self.guide = LiveGuide(self, app, self.settings, self.jobs, lambda: self.gemini_key,
                                self._render, self._show_notice)
         self.guide.lost.connect(self._screen_lost)
+        self.runner = CommandRunner(self, self.guide, self.jobs, self.settings, lambda: self.gemini_key)
+        self.runner.changed.connect(self._render)
+        self.runner.finished.connect(self._report)
+        self.runner.review_requested.connect(self._announce_review)
+        self._review: Review | None = None
         self.dictation_key = load_shortcut(self.settings, "dictation", DEFAULT_DICTATION)
         self.stop_key = load_shortcut(self.settings, "stop", DEFAULT_STOP)
         try:
@@ -243,10 +250,28 @@ class ControlBar(QWidget):
         guide_row = QHBoxLayout()
         self.screen_button = self._button("화면 관찰 시작", self._toggle_screen)
         self.voice_goal_button = self._button("음성으로 요청", self._toggle_voice_goal)
+        self.intent = QComboBox()
+        self.intent.setAccessibleName("에이전트 동작")
+        self.intent.addItem("위치 안내", "guide")
+        self.intent.addItem("명령 실행", "execute")
+        self.intent.addItem("승인 연습", "practice")
+        self.intent.currentIndexChanged.connect(self._change_intent)
+        guide_row.addWidget(self.intent)
         guide_row.addWidget(self.screen_button)
         guide_row.addWidget(self.voice_goal_button)
         guide_row.addStretch()
         agent_layout.addLayout(guide_row)
+        self.scenarios = QComboBox()
+        self.scenarios.setAccessibleName("연습할 중요 행동")
+        for case in (
+            Review("파일 삭제", "예시 문서.txt", "휴지통으로 이동", True),
+            Review("메일 발송", "example@example.com", "내일 오전에 뵙겠습니다.", True),
+            Review("결제", "예시 상점", "도서 한 권 · 12,000원", True),
+            Review("민감정보 제공", "예시 신청서", "연락처 · 010-0000-0000", True),
+        ):
+            self.scenarios.addItem(case.action, case)
+        self.scenarios.currentIndexChanged.connect(self._invalidate_practice)
+        agent_layout.addWidget(self.scenarios)
         agent_row = QHBoxLayout()
         agent_layout.addLayout(agent_row)
         self.command = QLineEdit()
@@ -259,6 +284,24 @@ class ControlBar(QWidget):
         agent_row.addWidget(self.run_button)
         self.pause_button = self._button("일시정지", self._pause_or_resume)
         agent_row.addWidget(self.pause_button)
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setMaximumHeight(95)
+        self.log.setAccessibleName("완료한 단계")
+        agent_layout.addWidget(self.log)
+        self.review_panel = QWidget()
+        review_layout = QVBoxLayout(self.review_panel)
+        review_layout.setContentsMargins(0, 0, 0, 0)
+        self.details = QPlainTextEdit(readOnly=True)
+        self.details.setMaximumHeight(115)
+        self.details.setAccessibleName("승인할 대상과 내용")
+        review_layout.addWidget(self.details)
+        choices = QHBoxLayout()
+        self.reject = self._button("거절", lambda: self._decide(False))
+        self.allow = self._button("이번 한 번 승인", lambda: self._decide(True))
+        choices.addWidget(self.reject)
+        choices.addWidget(self.allow)
+        review_layout.addLayout(choices)
+        agent_layout.addWidget(self.review_panel)
         layout.addWidget(self.agent_controls)
 
         self.screen_context = QLabel()
@@ -342,6 +385,7 @@ class ControlBar(QWidget):
 
     def _select_mode(self, mode: Mode) -> None:
         if mode != self.session.mode:
+            self.runner.end_session()
             self._cancel_capture()
             self.guide.stop()
         self.session.select(mode)
@@ -349,6 +393,7 @@ class ControlBar(QWidget):
 
     def _toggle_dictation(self) -> None:
         if self.session.mode == Mode.AGENT:
+            self.runner.end_session()
             self._cancel_capture()
             self.guide.stop()
         if self.settings.value("voice/provider", "demo") == "demo":
@@ -457,8 +502,7 @@ class ControlBar(QWidget):
         self._render()
 
     def _mic_failed(self, error: str) -> None:
-        self._cancel_capture()
-        self.session.stop()
+        self._stop()
         self.session.feedback = error
         self._render()
 
@@ -474,20 +518,89 @@ class ControlBar(QWidget):
         self.jobs.cancel("audio")
 
     def _stop(self) -> None:
+        self.runner.end_session()
         self._cancel_capture()
         self.guide.stop()
         self.session.stop()
         self._render()
 
+    def _invalidate_practice(self) -> None:
+        if self.runner.review and self.runner.review.simulation:
+            self.runner.stop()
+            self.session.feedback = "연습 대상이 바뀌어 이전 승인을 취소했습니다."
+            self._render()
+
+    def _change_intent(self) -> None:
+        self.runner.stop()
+        self.runner.history.clear()
+        self.session.stop()
+        self._cancel_capture()
+        if self.intent.currentData() == "practice":
+            self.runner.end_session()
+            self.guide.stop()
+        elif self.guide.active:
+            self.guide.pause()
+            self.guide.resume()
+            self._start_listener()
+        self.session.feedback = ""
+        self._render()
+
+    def _speak(self, text: str) -> None:
+        if self.settings.value("screen/voice", True, type=bool):
+            try:
+                self.guide.voice.speak(text)
+            except (ImportError, RuntimeError):
+                self._show_notice("시스템 음성을 사용할 수 없습니다.")
+
+    def _report(self, text: str) -> None:
+        self.session.feedback = text
+        self._render()
+        self._speak(text)
+
+    def _announce_review(self) -> None:
+        self._speak("작업 대상과 내용을 확인하고 화면에서 승인하거나 거절하세요.")
+
+    def _decide(self, allow: bool) -> None:
+        if self._review is not None:
+            self.guide.voice.stop()
+            self.runner.decide(self._review, allow)
+
     def _start_agent(self) -> None:
         if self._voice_goal or self.jobs.active("audio"):
             return
-        request = self.session.start_agent(self.command.text())
+        if self.intent.currentData() == "practice":
+            self.runner.preview_review(self.scenarios.currentData())
+            return
+        goal = self.command.text().strip()
+        if not goal or self.session.mode != Mode.AGENT:
+            return
+        control = control_word(goal)
+        if control == "stop":
+            self._stop()
+            return
+        if self.intent.currentData() == "execute":
+            if control == "pause":
+                self.runner.pause()
+            elif control == "resume":
+                self.runner.resume()
+            else:
+                self.guide.voice.stop()
+                self.session.feedback = ""
+                self.runner.start(goal, undo=control == "undo")
+            self._render()
+            return
+        request = self.session.start_agent(goal)
         if request is not None:
             self._run_agent_request(request)
         self._render()
 
     def _pause_or_resume(self) -> None:
+        if self.runner.busy:
+            if self.runner.phase == Phase.PAUSED:
+                self.runner.resume()
+            else:
+                self.runner.pause()
+            return
         if self.session.phase == Phase.PAUSED:
             request = self.session.resume()
             if request is not None:
@@ -514,6 +627,7 @@ class ControlBar(QWidget):
         return accepted
 
     def _screen_lost(self, message: str) -> None:
+        self.runner.end_session()
         self._cancel_capture()
         self.session.stop()
         self.session.feedback = message
@@ -556,7 +670,7 @@ class ControlBar(QWidget):
             self._show_notice(str(error))
             return
         self._voice_goal = True
-        self.session.feedback = "안내 요청을 말한 뒤 음성 요청 종료를 누르세요."
+        self.session.feedback = "요청을 말한 뒤 음성 요청 종료를 누르세요."
         self._render()
 
     def _finish_voice_goal(self) -> None:
@@ -606,15 +720,23 @@ class ControlBar(QWidget):
             self._send_voice_goal(clip)
 
     def _send_voice_goal(self, clip: AudioClip) -> None:
+        wake = self.settings.value("screen/wake", "").strip() if self._listening else ""
         key, model = self.gemini_key, self.settings.value("gemini/model", DEFAULT_MODEL)
-        self.session.feedback = "말한 안내 요청을 인식하는 중입니다."
+        self.session.feedback = "음성 요청을 인식하는 중입니다."
 
         def receive(result, error):
             if error or not result or not result.cleaned:
                 self._show_notice(error or "인식할 음성이 없습니다.")
             elif self.session.mode == Mode.AGENT and self.guide.active:
-                self.command.setText(result.cleaned)
-                self._start_agent()
+                text = result.cleaned.strip()
+                if wake and not control_word(text):
+                    if not text.casefold().startswith(wake.casefold()):
+                        self.session.feedback = "호출어를 기다립니다."
+                        return
+                    text = text[len(wake):].lstrip(" ,.!?:")
+                if text:
+                    self.command.setText(text)
+                    self._start_agent()
             self._start_listener()
 
         self.jobs.start("audio", lambda cancel: Gemini(key, model, cancel).transcribe(clip), receive)
@@ -633,7 +755,7 @@ class ControlBar(QWidget):
 
     def _render(self) -> None:
         agent = self.session.mode == Mode.AGENT
-        phase = self.session.phase
+        phase = self.runner.phase if self.runner.busy else self.session.phase
         self.phase.setText(phase.value)
         self.agent_mode.setChecked(agent)
         self.dictation_mode.setChecked(not agent)
@@ -650,7 +772,7 @@ class ControlBar(QWidget):
         sends = []
         if self.jobs.in_flight("audio"):
             sends.append("Gemini 음성")
-        if self.jobs.in_flight("guide", "screen"):
+        if self.jobs.in_flight("guide", "screen", "plan", "reading"):
             sends.append("Gemini 화면")
         sending = " · ".join(sends) + " 전송 요청 중" if sends else "외부 전송 없음"
         screen_status = "화면 관찰 중" if self.guide.capturing else (
@@ -660,21 +782,52 @@ class ControlBar(QWidget):
         self.screen_button.setText("화면 관찰 종료" if self.guide.active else "화면 관찰 시작")
         self.screen_button.setEnabled(self.guide.active or phase == Phase.IDLE)
         self.voice_goal_button.setText("음성 요청 종료" if self._voice_goal else "음성으로 요청")
-        self.voice_goal_button.setEnabled(self.guide.active and phase == Phase.IDLE and not self.jobs.active("audio"))
-        self.run_button.setText("위치 안내" if self.guide.active else "실행 예시")
-        self.command.setPlaceholderText(
-            "예: 저장 버튼이 어디 있어?" if self.guide.active else "예: 메모장에 오늘 할 일 정리해 줘"
-        )
-        self.run_button.setEnabled(phase == Phase.IDLE and not self._voice_goal and not self.jobs.active("audio"))
+        self.voice_goal_button.setEnabled(self.guide.active and self.session.phase == Phase.IDLE
+                                         and not self.jobs.active("audio"))
+        execute = self.intent.currentData() == "execute"
+        practice = self.intent.currentData() == "practice"
+        self.screen_button.setVisible(not practice)
+        self.voice_goal_button.setVisible(not practice)
+        self.scenarios.setVisible(practice)
+        self.command.setVisible(not practice)
+        if practice:
+            self.run_button.setText("검토 요청")
+        elif execute:
+            self.run_button.setText("추가 지시" if self.runner.busy else "명령 실행")
+            self.command.setPlaceholderText("예: 메모장 열고 오늘 할 일 세 개를 적어줘")
+        else:
+            self.run_button.setText("위치 안내" if self.guide.active else "실행 예시")
+            self.command.setPlaceholderText(
+                "예: 저장 버튼이 어디 있어?" if self.guide.active else "예: 메모장에 오늘 할 일 정리해 줘"
+            )
+        self.run_button.setEnabled(self.session.phase == Phase.IDLE and not self._voice_goal
+                                   and not self.jobs.active("audio"))
+        self._review = self.runner.review
+        if not self._review and not self.details.document().isEmpty():
+            self.details.clear()
+        if self._review:
+            review = self._review
+            self.allow.setText("연습 승인" if review.simulation else "이번 한 번 승인")
+            details = f"{review.action}\n대상 · {review.target}\n{review.content}"
+            if details != self.details.toPlainText():
+                self.details.setPlainText(details)
+        self.review_panel.setVisible(self._review is not None)
+        self.log.setVisible(execute and bool(self.runner.history))
+        history = "\n".join(f"{i}. {item}" for i, item in enumerate(self.runner.history, 1))
+        if history != self.log.toPlainText():
+            self.log.setPlainText(history)
+            self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
         context = self.guide.error or self.guide.context
         self.screen_context.setText(context)
         self.screen_context.setVisible(agent and bool(context))
         self.pause_button.setEnabled(phase in (Phase.WORKING, Phase.PAUSED))
         self.pause_button.setText("재개" if phase == Phase.PAUSED else "일시정지")
-        self.feedback.setText(self.session.feedback)
-        self.feedback.setVisible(bool(self.session.feedback))
+        message = self.runner.progress or self.session.feedback
+        self.feedback.setText(message)
+        self.feedback.setVisible(bool(message))
 
     def closeEvent(self, event) -> None:
+        self.runner.end_session()
         self._cancel_capture()
         self.guide.stop()
         self.jobs.close()

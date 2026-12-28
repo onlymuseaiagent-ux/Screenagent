@@ -1,0 +1,82 @@
+"""Exercise the desktop bar without a display when the optional Qt dependency is available."""
+
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+from unittest.mock import patch
+
+
+@skipUnless(find_spec("PySide6") is not None, "optional PySide6 GUI dependency is absent")
+class ControlBarTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        with patch.dict("os.environ", {"QT_QPA_PLATFORM": "offscreen"}):
+            cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from PySide6.QtCore import QSettings
+        from screenagent.ui import ControlBar
+
+        directory = self.enterContext(TemporaryDirectory())
+        settings_path = str(Path(directory) / "settings.ini")
+        self.enterContext(
+            patch("screenagent.ui.QSettings", lambda *_: QSettings(
+                settings_path, QSettings.Format.IniFormat
+            ))
+        )
+        self.bar = ControlBar(self.app)
+        self.addCleanup(self.bar.close)
+        self.bar.show()
+        self.app.processEvents()
+
+    def test_modes_and_cancelled_work_through_bar(self):
+        from PySide6.QtTest import QTest
+        from screenagent.session import Phase
+
+        self.assertTrue(self.bar.isVisible())
+        self.assertIn("외부 전송 없음", self.bar.privacy.text())
+        self.bar.dictation_button.click()
+        self.assertEqual(self.bar.session.phase, Phase.RECORDING)
+        self.bar.dictation_button.click()
+        self.assertIn("정리 결과", self.bar.feedback.text())
+
+        self.bar.agent_mode.click()
+        self.bar.command.setText("테스트 명령")
+        self.bar.run_button.click()
+        self.bar.pause_button.click()
+        self.assertEqual(self.bar.session.phase, Phase.PAUSED)
+        self.bar.pause_button.click()
+        self.assertEqual(self.bar.session.phase, Phase.WORKING)
+        self.bar.stop_button.click()
+        QTest.qWait(1300)
+        self.assertEqual(self.bar.feedback.text(), "중단됨")
+
+        self.bar.run_button.click()
+        QTest.qWait(1500)
+        self.assertIn("가상 화면 작업 예시", self.bar.feedback.text())
+
+    def test_shortcut_change_is_saved_for_next_bar(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QPushButton
+        from screenagent.shortcuts import Shortcut
+        from screenagent.ui import ControlBar
+
+        def choose_space():
+            dialog = self.app.activeModalWidget()
+            dialog.dictation.key.setCurrentText("Space")
+            dialog.dictation.taps.setCurrentIndex(1)
+            dialog._save()
+
+        settings_button = next(
+            button for button in self.bar.findChildren(QPushButton)
+            if button.text() == "단축키 설정"
+        )
+        QTimer.singleShot(0, choose_space)
+        settings_button.click()
+        self.assertIn("Space 두 번", self.bar.shortcut_hint.text())
+        another_bar = ControlBar(self.app)
+        self.addCleanup(another_bar.close)
+        self.assertEqual(another_bar.dictation_key, Shortcut("Space", taps=2))

@@ -388,3 +388,43 @@ class ControlBarTests(TestCase):
         dialog.save.click()
         self.assertIn("API 키", dialog.error.text())
         self.assertFalse(dialog.settings.contains("nvidia/model"))
+
+    def test_offline_diagnostics_launch_only_selected_checks_and_release(self):
+        from unittest.mock import Mock
+        from PySide6.QtGui import QImage
+        from screenagent.actions import Kind
+        from screenagent.diagnostics import Diagnostics
+        from screenagent.screen_view import CapturedScreen
+        from screenagent.voice_gate import wav_clip
+
+        service = self.enterContext(patch("screenagent.transport.build_opener"))
+        driver = self.enterContext(patch("screenagent.diagnostics.WindowsDesktop")).return_value
+        driver.perform.return_value = "검증 완료"
+        window = Diagnostics(self.app)
+        self.addCleanup(window.close)
+        window.show()
+        window.mic = Mock(active=False)
+        window.mic.start.assert_not_called()
+        driver.perform.assert_not_called()
+        frame = CapturedScreen(QImage(100, 100, QImage.Format.Format_RGB32), bytes(240), (0, 0, 100, 100))
+        frame.image.fill(0xffcc0011)
+        with patch("screenagent.diagnostics.capture", return_value=frame):
+            window.buttons[0].click()
+            self.assertIn("캡처 성공", window.log.toPlainText())
+            self.assertTrue(window.overlay.isVisible())
+        window.buttons[2].click()
+        self.assertTrue(window.timer.isActive())
+        window._stop()
+        window.mic.cancel.assert_called()
+        self.assertFalse(window.overlay.isVisible())
+        self.assertFalse(window.timer.isActive())
+        window.mic.finish.return_value = wav_clip(b"\x00\x10" * 4000, 16000, 1)
+        window._end_recording()
+        self.assertIn("마이크 신호 확인", window.log.toPlainText())
+        window.buttons[4].click()
+        self._wait_for(lambda: not window.jobs.active("desktop"))
+        self.assertEqual([args.args[0].kind for args in driver.perform.call_args_list], [Kind.NOTE, Kind.APPEND])
+        window.buttons[5].click()
+        self._wait_for(lambda: not window.jobs.active("desktop"))
+        self.assertEqual(driver.perform.call_args.args[0].value, "123*45")
+        service.assert_not_called()

@@ -25,12 +25,21 @@ def run_demo() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Screenagent")
-    parser.add_argument("--demo", action="store_true", help="GUI 없이 오프라인 데모를 실행합니다.")
-    if parser.parse_args().demo:
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check-windows", action="store_true", help="외부 연결 없이 Windows 기능을 점검합니다.")
+    modes.add_argument("--demo", action="store_true", help="GUI 없이 오프라인 데모를 실행합니다.")
+    args = parser.parse_args()
+    if args.demo:
         run_demo()
         return 0
+    if args.check_windows and sys.platform != "win32":
+        print("기기 점검은 Windows에서 실행하세요.", file=sys.stderr)
+        return 2
     try:
-        from .ui import run
+        if args.check_windows:
+            from .diagnostics import run
+        else:
+            from .ui import run
     except ModuleNotFoundError as error:
         if error.name != "PySide6":
             raise

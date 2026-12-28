@@ -83,6 +83,7 @@ class CommandRunner(QObject):
         self.jobs.cancel("plan", "reading")
         self._steps.clear()
         if self.phase == Phase.REVIEW:
+            self.guide.watch_execution(True)
             self.phase = Phase.WORKING
         self.progress = "완료된 단계에 이어 새 지시를 반영합니다."
         self.changed.emit()
@@ -123,11 +124,12 @@ class CommandRunner(QObject):
                 self._automatic = False
             return
         self.desktop.paused.set()
-        self._automatic = automatic
+        self.guide.watch_execution(False)
+        self._automatic = automatic and self.settings.value("screen/resume", True, type=bool)
         self.phase = Phase.PAUSED
         self.jobs.cancel("plan", "reading")
         self.review = self._approved = None
-        self.progress = "사용자 조작이 끝나기를 기다립니다." if automatic else "작업을 일시정지했습니다."
+        self.progress = "사용자 조작이 끝나기를 기다립니다." if self._automatic else "작업을 일시정지했습니다."
         self.changed.emit()
 
     def resume(self) -> None:
@@ -141,6 +143,7 @@ class CommandRunner(QObject):
             return
         self._automatic = False
         self.desktop.paused.clear()
+        self.guide.watch_execution(True)
         self.phase = Phase.WORKING
         self.progress = "화면을 다시 확인했습니다. 이어서 진행합니다."
         self.changed.emit()
@@ -170,6 +173,7 @@ class CommandRunner(QObject):
             self._finish(str(error))
             return
         self._approved, self.review = self.review, None
+        self.guide.watch_execution(True)
         self.phase = Phase.WORKING
         self.changed.emit()
 
@@ -195,7 +199,7 @@ class CommandRunner(QObject):
                     any(self.jobs.active(k) for k in ("plan", "reading", "desktop", "audio"))):
                 return
             if self._pending:
-                self._snapshot()
+                self.guide.observe(self._snapshot(), now, after_step=True)
                 self._pending = False
             if self._plan_needed:
                 self._request_plan()
@@ -237,6 +241,7 @@ class CommandRunner(QObject):
             raise ProviderError("읽기 전용입니다. 설정에서 Windows 앱 조작을 허용해야 합니다.")
         review = self.desktop.review(step)
         if review and review != self._approved:
+            self.guide.watch_execution(False)
             self.review = review
             self.progress = "아래 대상과 내용을 확인해 주세요."
             self.phase = Phase.REVIEW

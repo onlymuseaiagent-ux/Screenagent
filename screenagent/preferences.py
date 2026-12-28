@@ -161,16 +161,23 @@ class PreferencesDialog(QDialog):
         for name, page in self.accounts.items():
             page.erase.toggled.connect(lambda checked, p=name: self._erase_changed(p, checked))
         self.background = self._option("screen/background", "대기 중에도 화면 요약 요청", True)
+        self.fast = self._option("screen/fast", "실행 중에도 화면 요약 요청 (추가 요금 가능)",
+                                 not self.send_screen.isChecked())
+        self.auto_resume = self._option("screen/resume", "사용자 조작이 끝나면 자동 재개", True)
         screen_tab = QWidget()
         form = QFormLayout(screen_tab)
         form.addRow("관찰 모니터", self.display)
         form.addRow("화면 분석 · 계획", self.screen_provider)
         form.addRow("", self.continuous)
         form.addRow("", self.control)
+        form.addRow("", self.auto_resume)
+        self.continuous.toggled.connect(self.fast.setEnabled)
+        self.fast.setEnabled(self.continuous.isChecked())
         self.continuous.toggled.connect(self.background.setEnabled)
         self.background.setEnabled(self.continuous.isChecked())
         form.addRow("", self.send_screen)
         form.addRow("", self.background)
+        form.addRow("", self.fast)
         form.addRow(QLabel("이번 실행의 요청 시도 · 본문 크기"))
         counts = usage.snapshot()
         for name, (calls, size) in counts.items():
@@ -287,7 +294,8 @@ class PreferencesDialog(QDialog):
             ("voice/send", self.send_audio), ("screen/send", self.send_screen),
             ("screen/background", self.background), ("screen/voice", self.speak_guide),
             ("screen/listen", self.auto_listen), ("screen/control", self.control),
-            ("screen/continuous", self.continuous),
+            ("screen/continuous", self.continuous), ("screen/fast", self.fast),
+            ("screen/resume", self.auto_resume),
         ):
             self.settings.setValue(name, control.isChecked())
         self.settings.sync()

@@ -144,7 +144,8 @@ class FocusedEditor:
         return EditTarget(window, field, thread, process.value, (start.value, end.value))
 
     def insert(self, target: EditTarget | None, text: str) -> bool:
-        if target is None or not text.strip() or "\0" in text or self.current() != target:
+        if (target is None or target.selection[0] != target.selection[1]
+                or not text.strip() or "\0" in text or self.current() != target):
             return False
         value = C.create_unicode_buffer(text)
         return self._send(target.field, 0x00C2, 1, C.addressof(value)) is not None  # EM_REPLACESEL

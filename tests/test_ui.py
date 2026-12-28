@@ -428,3 +428,21 @@ class ControlBarTests(TestCase):
         self._wait_for(lambda: not window.jobs.active("desktop"))
         self.assertEqual(driver.perform.call_args.args[0].value, "123*45")
         service.assert_not_called()
+
+    def test_execution_observation_is_opt_in_and_suspended_for_review(self):
+        from screenagent.actions import Kind, Step
+        self.bar.settings.setValue("screen/fast", True)
+        self.bar.settings.setValue("screen/background", False)
+        self.bar.settings.setValue("screen/resume", False)
+        _, driver = self._execution_mode([Step(Kind.EDGE, "https://example.org/")])
+        guide = self.bar.guide
+        self.assertTrue(guide._watch_execution)
+        self.bar.runner.pause(automatic=True)
+        self.assertFalse(guide._watch_execution)
+        self.assertFalse(self.bar.runner._automatic)
+        self.bar.runner.resume()
+        self.assertTrue(guide._watch_execution)
+        self._wait_for(lambda: self.bar.review_panel.isVisible())
+        self.assertFalse(guide._watch_execution)
+        self.bar.reject.click()
+        driver.perform.assert_not_called()

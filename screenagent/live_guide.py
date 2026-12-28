@@ -36,6 +36,7 @@ class LiveGuide(QObject):
         self._geometry = None
         self._presented_fingerprint = b""
         self._patch = b""
+        self._watch_execution = False
         self.continuous = True
         self._goal_busy = False
         self._paused = False
@@ -78,7 +79,7 @@ class LiveGuide(QObject):
         self.clear_annotation()
         self.screen = None
         self._geometry = None
-        self._goal_busy = self._paused = False
+        self._goal_busy = self._paused = self._watch_execution = False
         self.context = self.error = ""
         self.changed()
 
@@ -99,14 +100,21 @@ class LiveGuide(QObject):
     def resume(self) -> None:
         self._paused = False
 
+    def watch_execution(self, active: bool) -> None:
+        self._watch_execution = active and self.settings.value("screen/fast", False, type=bool)
+        if not active:
+            self.jobs.cancel("screen")
+
     def executing(self, active: bool) -> None:
         if not self.active:
             return
         self._goal_busy = active
         if active:
+            self.watch_execution(True)
             self.jobs.cancel("screen")
             self._timer.start(100)
         else:
+            self._watch_execution = False
             self._rate.finish_goal(monotonic())
             self._timer.start(250)
 
@@ -200,10 +208,20 @@ class LiveGuide(QObject):
             or scene_changed(self._patch, frame.patch(self.overlay.mark))
         ):
             self.clear_annotation()
-        if (self._goal_busy or not self.settings.value("screen/send", False, type=bool)
-                or not self.settings.value("screen/background", True, type=bool)
-                or self.jobs.active("screen") or self.jobs.active("guide")
-                or not self._rate.due(now, frame.fingerprint)):
+        self.observe(frame, now)
+
+    def observe(self, frame, now: float, after_step=False) -> None:
+        # Never enqueue a backlog, including after the user cancelled a slow request.
+        if (not self.continuous or not self.capturing
+                or not self.settings.value("screen/send", False, type=bool)
+                or self.jobs.in_flight("screen", "guide", "plan", "reading")
+                or self.jobs.active("screen") or now < self._rate.retry_after):
+            return
+        if self._goal_busy:
+            if not self._watch_execution or (not after_step and now < self._rate.sent_at + 0.5):
+                return
+        elif (not self.settings.value("screen/background", True, type=bool)
+              or not self._rate.due(now, frame.fingerprint)):
             return
         try:
             jpeg = frame.jpeg(1024)

@@ -26,6 +26,15 @@ class ActionTests(TestCase):
         step, = parse_steps({"steps": [{"kind": "edge", "value": url}]}, f"열어줘 {url}")
         self.assertEqual(WindowsDesktop().review(step).content, url)
 
+    def test_edge_requires_the_complete_address_supplied_by_the_user(self):
+        for goal in ("https://example.org.other.com", "https://example.org/full",
+                     "https://example.org?query=1"):
+            with self.subTest(goal=goal), self.assertRaises(ProviderError):
+                parse_steps({"steps": [{"kind": "edge", "value": "https://example.org"}]}, goal)
+        plan = parse_steps({"steps": [{"kind": "edge", "value": "https://example.org/"}]},
+                           "Edge로 https://example.org/ 열어줘")
+        self.assertEqual(plan[0].kind, Kind.EDGE)
+
     def test_verifies_calculator_display_and_control_words(self):
         *_, expected = calculation("124 * 10")
         self.assertTrue(matches_result("표시 값 1,240", expected))
@@ -88,3 +97,12 @@ class ActionTests(TestCase):
         self.assertEqual(document, "메모 ✨\r\n🎨")
         with self.assertRaises(ProviderError):
             device.review(Step(Kind.UNDO))
+
+    def test_dictation_never_replaces_existing_selection(self):
+        from screenagent.windows_data import EditTarget, FocusedEditor
+        editor = FocusedEditor()
+        target = EditTarget(1, 2, 3, 4, (10, 18))
+        editor.current = Mock(return_value=target)
+        editor._send = Mock()
+        self.assertFalse(editor.insert(target, "new"))
+        editor._send.assert_not_called()

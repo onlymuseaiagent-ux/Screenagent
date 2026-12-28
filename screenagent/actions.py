@@ -90,7 +90,9 @@ def parse_steps(payload: dict, goal: str) -> list[Step]:
             calculation(value)
         if kind == Kind.EDGE:
             validate_address(value)
-            if value not in goal:
+            # A shorter prefix can point at a different domain or endpoint.
+            if not re.search(r"(?<![A-Za-z0-9+.-])" + re.escape(value)
+                             + r"""(?=$|[\s<>"'\]\)>,!。]|\.(?:\s|$))""", goal):
                 raise ProviderError("열고 싶은 HTTPS 주소를 명령에 직접 포함하세요.")
         steps.append(Step(kind, value))
     return steps

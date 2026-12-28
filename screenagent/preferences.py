@@ -110,6 +110,7 @@ class PreferencesDialog(QDialog):
             page = LoginPage(name, settings, parent.logins, self.jobs)
             self.login_pages[name] = page
             self.login_tabs.addTab(page, label)
+            page.use.clicked.connect(lambda checked=False, p=page: self._use_login(p))
             page.probe.clicked.connect(lambda checked=False, p=page: self._probe_login(p))
             page.changed.connect(lambda p: self._erase_changed(p, True))
         account_layout.addWidget(self.login_tabs)
@@ -190,6 +191,7 @@ class PreferencesDialog(QDialog):
         update_audio()
         note.setWordWrap(True)
         voice_form.addRow(note)
+        self.voice_tab = voice_tab
         self.tabs.addTab(voice_tab, "음성과 받아쓰기")
 
         self.display = QComboBox()
@@ -234,10 +236,11 @@ class PreferencesDialog(QDialog):
         form.addRow("", self.fast)
         form.addRow(QLabel("이번 실행의 요청 시도 · 본문 크기"))
         counts = usage.snapshot()
-        for name, (calls, size) in counts.items():
-            form.addRow(name, QLabel(f"{calls}회 · {size / 1024:.1f} KiB"))
-        if not counts:
-            form.addRow(QLabel("아직 요청이 없습니다."))
+        summary = QLabel("   /   ".join(f"{name} {calls}회 · {size / 1024:.1f} KiB"
+                                     for name, (calls, size) in counts.items()) or "아직 요청이 없습니다.")
+        summary.setWordWrap(True)
+        form.addRow(summary)
+        self.screen_tab = screen_tab
         self.tabs.addTab(screen_tab, "화면과 전송")
         self.error = QLabel()
         self.error.setObjectName("warning")
@@ -276,6 +279,21 @@ class PreferencesDialog(QDialog):
         busy = self.jobs.active("check")
         for control in (self.login_tabs, self.test, self.fetch, self.account_pages, self.save, self.account_selector):
             control.setEnabled(not busy)
+
+    def _use_login(self, page):
+        try:
+            choice = page.choice()
+        except ProviderError as error:
+            page.status.setText(str(error))
+            return
+        if choice not in self.verified:
+            page.status.setText("시험 이미지 전송을 눌러 이 모델의 이미지 지원을 먼저 확인하세요.")
+            return
+        self.screen_provider.setCurrentIndex(self.screen_provider.findData(choice.provider))
+        self.send_screen.setChecked(False)
+        self.tabs.setCurrentWidget(self.screen_tab)
+        self.error.setText("화면 이미지와 요청 전송을 켜고, 자동 요약 여부를 확인한 뒤 저장하세요.")
+        self.send_screen.setFocus()
 
     def _probe_login(self, page):
         try:
@@ -371,6 +389,10 @@ class PreferencesDialog(QDialog):
         for name, page in self.login_pages.items():
             self.settings.setValue(name + "/pid", page.pid)
             self.settings.setValue(name + "/model", page.model_id())
+            match = any(isinstance(c, LoginChoice) and c.provider == name and c.pid == page.pid
+                        and c.model == page.model_id() for c in self.verified)
+            self.settings.setValue(name + "/tested", [page.pid, page.model_id()]
+                                   if match and page.pid in page.connected else [])
         self.settings.setValue("screen/backup", self.backup.currentData())
         for name, page in self.accounts.items():
             self.settings.setValue(f"{name}/model", page.model.currentText().strip())

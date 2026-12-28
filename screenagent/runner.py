@@ -268,7 +268,8 @@ class CommandRunner(QObject):
                 self._finish("화면을 조작할 때는 한 번에 한 단계씩만 요청할 수 있습니다.")
                 return
             if steps[0].kind in VISUAL and steps[0].kind != Kind.SCROLL and self.history:
-                if self.history[-1] == f"{steps[0].label} · {steps[0].value}":
+                label = steps[0].value.partition("\n")[0]
+                if self.history[-1] == f"{steps[0].label} · {label}":
                     self._finish("같은 조작이 반복되어 중단했습니다. 화면을 확인하세요.")
                     return
             self._steps = steps.copy()

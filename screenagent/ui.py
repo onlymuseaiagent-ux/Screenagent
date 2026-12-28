@@ -161,7 +161,14 @@ class ControlBar(QWidget):
         self.logins = Accounts()
         self._temporary_provider = ""
         self.keys = {}
-        self.verified: set[ModelChoice] = set()
+        self.verified: set[ModelChoice | LoginChoice] = set()
+        for name in SERVICES:
+            try:
+                choice = self._login_choice(name)
+                if self.settings.value(name + "/tested") == [choice.pid, choice.model]:
+                    self.verified.add(choice)
+            except ProviderError:
+                pass
         for provider, label in NAMES.items():
             try:
                 self.keys[provider] = read_key(provider)
@@ -277,6 +284,8 @@ class ControlBar(QWidget):
         guide_row.addWidget(self.screen_button)
         guide_row.addWidget(self.voice_goal_button)
         guide_row.addStretch()
+        self.audio_settings = self._button("음성 설정", lambda: self._edit_preferences(voice=True))
+        guide_row.addWidget(self.audio_settings)
         agent_layout.addLayout(guide_row)
         self.scenarios = QComboBox()
         self.scenarios.setAccessibleName("연습할 중요 행동")
@@ -343,8 +352,11 @@ class ControlBar(QWidget):
         self.shortcut_issue.setWordWrap(True)
         self.shortcut_issue.hide()
         layout.addWidget(self.shortcut_issue)
+        startup_notice = self.session.feedback
         self.session.select(Mode.AGENT)
         self.intent.setCurrentIndex(self.intent.findData("execute"))
+        self.session.feedback = startup_notice
+        self.talk.setFocus()
         self._render()
 
     def install_shortcuts(self) -> None:
@@ -412,9 +424,12 @@ class ControlBar(QWidget):
                  else self.settings.value("gemini/model", DEFAULTS["gemini"]))
         return ModelChoice(name, model, self.keys.get(name, ""))
 
-    def _edit_preferences(self) -> None:
+    def _edit_preferences(self, checked=False, *, voice=False) -> None:
         self._stop()
+        self.session.feedback = ""
         dialog = PreferencesDialog(self, self.settings, self.keys, self.verified)
+        if voice:
+            dialog.tabs.setCurrentWidget(dialog.voice_tab)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.keys = dialog.keys
             self.verified = dialog.verified
@@ -658,9 +673,9 @@ class ControlBar(QWidget):
         if (self.intent.currentData() == "execute" and not (
                 self.guide.active and not self.runner.busy and asks_for_position(goal))):
             if not self.guide.active and not control:
-                self.session.feedback = "화면 관찰 시작을 누르면 이 명령을 실행할 수 있습니다."
-                self._render()
-                return
+                self._toggle_screen()
+                if not self.guide.active:
+                    return
             if control == "pause":
                 self.runner.pause()
             elif control == "resume":
@@ -937,8 +952,8 @@ class ControlBar(QWidget):
             self.example.setText("“메모장 열어 줘”   ·   “아래로 스크롤”")
         if not self.guide.active and agent and not practice:
             env = screen_service if self.settings.value("screen/send", False, type=bool) else "로컬"
-            self.privacy.setText(f"시작 시  {speech_service or '예시'} 음성 · 화면 {env} 관찰  /  마이크 꺼짐 · 외부 전송 없음"
-                                 if not sends else self.privacy.text())
+            if not sends:
+                self.privacy.setText(f"시작 시  {speech_service or '예시'} 음성 · 화면 {env} 관찰  /  마이크 꺼짐 · 외부 전송 없음")
         self.screen_button.setVisible(not practice)
         self.voice_goal_button.setVisible(not practice and self.guide.active and not self._listening)
         self.scenarios.setVisible(practice)
@@ -946,7 +961,8 @@ class ControlBar(QWidget):
         if practice:
             self.run_button.setText("검토 요청")
         elif execute:
-            self.run_button.setText("추가 지시" if self.runner.busy else "명령 실행")
+            self.run_button.setText("추가 지시" if self.runner.busy else
+                                    "명령 실행" if self.guide.active else "관찰 후 실행")
             self.command.setPlaceholderText("말하거나 여기에 명령 입력")
         else:
             self.run_button.setText("위치 안내" if self.guide.active else "실행 예시")

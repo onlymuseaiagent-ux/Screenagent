@@ -15,6 +15,8 @@ from .audio import Microphone
 from .desktop import WindowsDesktop, input_stamp
 from .guide import Guidance, Mark
 from .jobs import Jobs
+from .local_voice import LocalVoice
+from .appearance import STYLE
 from .screen_view import GuideOverlay, SystemVoice, capture
 from .shortcuts import DEFAULT_DICTATION, DEFAULT_STOP
 from .win_hotkeys import WindowsHotkeys
@@ -30,6 +32,7 @@ class Diagnostics(QWidget):
         self.overlay = GuideOverlay(self)
         self.voice = SystemVoice(self)
         self.hotkeys = None
+        self.culture = ""
         self.mic = Microphone(self)
         self.mic.failed.connect(self._mic_error)
         self.timer = QTimer(self, interval=3000, singleShot=True)
@@ -55,6 +58,8 @@ class Diagnostics(QWidget):
             ("기본 단축키 등록 · 입력 감지", self._keys),
             ("새 메모장에 시험 문장 쓰기", lambda: self._desktop(Kind.NOTE)),
             ("새 계산기에서 123 × 45", lambda: self._desktop(Kind.CALCULATE)),
+            ("Windows 한국어 인식 · 3초", lambda: self._record("ko-KR")),
+            ("Windows 영어 인식 · 3초", lambda: self._record("en-US")),
         )):
             button = QPushButton(title)
             button.clicked.connect(lambda checked=False, fn=check: self._check(fn))
@@ -72,12 +77,12 @@ class Diagnostics(QWidget):
         self.log.appendPlainText(message)
 
     def _refresh(self):
-        running = self.jobs.in_flight("desktop")
+        running = self.jobs.in_flight("desktop", "recognize")
         for item in [self.display, *self.buttons]:
             item.setEnabled(not running and not self.mic.active)
         state = "녹음 중 · 지금 말하세요" if self.mic.active else "마이크 꺼짐"
         if running:
-            state += " · 앱 확인 중"
+            state += " · 음성 인식 중" if self.jobs.active("recognize") else " · 검사 중"
         if self.hotkeys:
             state += " · 단축키 검사 중"
         self.indicator.setText(state + " · 외부 전송 없음")
@@ -109,7 +114,8 @@ class Diagnostics(QWidget):
             raise RuntimeError("한국어 시스템 음성을 사용할 수 없습니다.")
         self._log("시스템에 재생을 요청했습니다. 스피커에서 안내가 들리는지 확인하세요.")
 
-    def _record(self):
+    def _record(self, culture=""):
+        self.culture = culture
         self.voice.stop()
         self.mic.start()
         self.timer.start()
@@ -122,11 +128,17 @@ class Diagnostics(QWidget):
 
     def _end_recording(self):
         try:
-            with wave.open(BytesIO(self.mic.finish().data), "rb") as sound:
+            clip = self.mic.finish()
+            with wave.open(BytesIO(clip.data), "rb") as sound:
                 peak = max(map(abs, array("h", sound.readframes(sound.getnframes()))), default=0)
                 if peak < 100:
                     raise RuntimeError("입력 신호가 약합니다. 음소거와 마이크를 확인하세요.")
                 self._log(f"마이크 신호 확인 · {sound.getframerate()} Hz · 최대 {peak / 32768:.1%}")
+            if self.culture:
+                voice = LocalVoice(self.culture)
+                self.jobs.start("recognize", lambda cancel: voice.transcribe(clip, cancel),
+                                lambda result, error: self._log(error or ("인식 결과 · " +
+                                                               (result.raw or "들린 말이 없습니다."))))
         except (RuntimeError, wave.Error) as error:
             self._mic_error(str(error))
         self._refresh()
@@ -186,6 +198,7 @@ class Diagnostics(QWidget):
 
 def run() -> int:
     app = QApplication([])
+    app.setStyleSheet(STYLE)
     window = Diagnostics(app)
     window.show()
     return app.exec()

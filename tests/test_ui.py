@@ -530,3 +530,43 @@ class ControlBarTests(TestCase):
         self.assertFalse(self.bar.settings.value("voice/send", type=bool))
         self.assertFalse(self.bar.settings.value("screen/send", type=bool))
         self.assertEqual(self.bar._speech_model().provider, "ko-KR")
+
+    def test_login_screen_choice_requires_consent_and_remembers_exact_tested_profile(self):
+        from screenagent.preferences import PreferencesDialog
+        from screenagent.ui import ControlBar
+
+        self.bar.logins.profiles.return_value = [("one", "Account 1", True), ("two", "Account 2", True)]
+        dialog = PreferencesDialog(self.bar, self.bar.settings, {}, set())
+        self.addCleanup(dialog.close)
+        page = dialog.login_pages["chatgpt"]
+        with patch("screenagent.account_page.catalog", return_value=[("Model", "model")]):
+            page.picker.setCurrentIndex(page.picker.findData("one"))
+            self._wait_for(lambda: not dialog.jobs.active("check"))
+        self.assertEqual(page.model_id(), "model")
+        page.use.click()
+        self.assertIn("시험 이미지", page.status.text())
+        with patch("screenagent.preferences.check_image"):
+            page.probe.click()
+            self._wait_for(lambda: not dialog.jobs.active("check"))
+        page.use.click()
+        self.assertEqual(dialog.screen_provider.currentData(), "chatgpt")
+        self.assertFalse(dialog.send_screen.isChecked())
+        dialog.send_screen.setChecked(True)
+        dialog.save.click()
+        other = ControlBar(self.app)
+        self.addCleanup(other.close)
+        self.assertEqual(other._screen_model().pid, "one")
+        other.settings.setValue("chatgpt/pid", "two")
+        with self.assertRaisesRegex(RuntimeError, "시험 이미지"):
+            other._screen_model()
+
+    def test_voice_position_request_stays_in_execution_mode(self):
+        self.bar.agent_mode.click()
+        self.bar.intent.setCurrentIndex(self.bar.intent.findData("execute"))
+        self.bar.guide.screen = self.app.primaryScreen()
+        with patch.object(self.bar.guide, "ask") as ask, patch.object(self.bar.runner, "start") as start:
+            self.bar.command.setText("설정 버튼 어디 있어?")
+            self.bar.run_button.click()
+            ask.assert_called_once()
+            start.assert_not_called()
+            self.assertEqual(self.bar.intent.currentData(), "execute")

@@ -32,6 +32,8 @@ class LoginPage(QWidget):
         if provider == "vertex":
             self.model.setEditText(settings.value("vertex/model", "gemini-2.5-flash"))
         self.probe = QPushButton("시험 이미지 전송")
+        self.use = QPushButton("이 계정으로 화면 분석 설정")
+        self.use.setObjectName("primary")
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -46,6 +48,7 @@ class LoginPage(QWidget):
         checks.addWidget(self.fetch)
         checks.addWidget(self.probe)
         layout.addRow(checks)
+        layout.addRow(self.use)
         text = ("ChatGPT 플랜 한도를 사용합니다. 이미지·텍스트만 지원합니다."
                 if provider == "chatgpt" else
                 "Google Cloud 데스크톱 OAuth JSON이 필요합니다. 프로젝트의 Gemini 사용료가 발생할 수 있습니다.")

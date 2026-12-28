@@ -164,6 +164,8 @@ def _run_uia(system: Path, request: dict, cancel: Event, paused: Event, script=_
                 else:
                     result = line
             if process.wait(timeout=1):
+                if script == NAVIGATE:
+                    raise ProviderError("대상 창이나 요소를 확인하지 못했습니다. 이름, 위치와 접근성 지원을 확인하세요.")
                 raise ProviderError("선택한 모니터에서 새 창과 접근성 요소를 확인할 수 없습니다.")
             return result
         finally:
@@ -335,10 +337,10 @@ class WindowsDesktop:
         request = target(self, step, display)
         if step.kind in (Kind.PRESS, Kind.FILL):
             if not approved or not approved.binding:
-                raise ProviderError("버튼을 누르려면 먼저 승인하세요.")
+                raise ProviderError("화면을 조작하려면 먼저 승인하세요.")
             _, key = json.loads(approved.binding)
             if approved != button_review(request, key):
-                raise ProviderError("승인한 창 또는 버튼이 바뀌었습니다.")
+                raise ProviderError("승인한 창 또는 요소가 바뀌었습니다.")
             request["identity"] = key
         self._before_action(cancel)
         outcome = _run_uia(self._system, request, cancel, self.paused, NAVIGATE)

@@ -108,7 +108,8 @@ def local_steps(goal: str) -> list[Step]:
     if fill:
         return parse_steps({"steps": [{"kind": "fill_empty", "value": fill[1].strip() + "\n" + fill[2]}]}, goal)
     note = re.fullmatch(r"(?:새\s*메모장에|(?:새\s*)?메모장(?:을)?\s*열고)\s+(.+?)\s*(?:이라고|라고)?\s*(?:적어|써)(?:\s*줘)?", text)
-    if note and len(note[1]) <= 1500:
+    if note and len(note[1]) <= 1500 and not re.search(
+            r"요약|정리|만들|번역|추천|작성|생성|계획|[0-9한두세네]\s*개", note[1]):
         return [Step(Kind.NOTE), Step(Kind.APPEND, note[1])]
     extra = re.fullmatch(r"(?:거기에|그\s*메모장에|이어서)\s+(.{1,1500}?)\s*(?:이라고|라고)?\s*(?:써|적어|추가해)(?:\s*줘)?", text)
     if extra:
@@ -126,7 +127,7 @@ def local_steps(goal: str) -> list[Step]:
 def parse_steps(payload: dict, goal: str) -> list[Step]:
     rows = payload.get("steps")
     if not isinstance(rows, list) or not 1 <= len(rows) <= 6:
-        raise ProviderError("메모장 작성, 사칙연산, HTTPS 주소 열기, 화면 읽기를 요청할 수 있습니다.")
+        raise ProviderError("실행 가능한 계획이 없습니다. 창 이름, 탭, 버튼이나 작업을 구체적으로 말해 주세요.")
     steps = []
     for row in rows:
         if not isinstance(row, dict) or set(row) != {"kind", "value"}:

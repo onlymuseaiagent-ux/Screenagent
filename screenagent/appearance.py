@@ -29,6 +29,7 @@ QPushButton:hover, QComboBox:hover { background: #edf1ff; border-color: #9dabea;
 QPushButton:checked, QPushButton#primary {
     background: #4857c8; color: white; border-color: #4857c8; font-weight: bold;
 }
+QDialogButtonBox QPushButton:default { background: #4857c8; color: white; }
 QPushButton#primary:hover, QPushButton:checked:hover { background: #3648b8; }
 QPushButton#talk { background: #a5f0d6; color: #154538; border: none; padding: 10px 18px;
     font-weight: bold; font-size: 14px; border-radius: 11px; }

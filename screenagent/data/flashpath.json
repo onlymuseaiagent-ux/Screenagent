@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "action": "scroll",
+      "direction": "down",
+      "ticks": 1,
+      "phrases": [
+        "아래로 스크롤",
+        "아래로 스크롤해 줘",
+        "아래로 내려",
+        "밑으로 내려 줘",
+        "스크롤 내려",
+        "scroll down",
+        "아래로 스크롤하기",
+        "아래로 스크롤 해줘",
+        "스크롤 내려 줘",
+        "밑으로 좀 내려 줘"
+      ]
+    },
+    {
+      "action": "scroll",
+      "direction": "up",
+      "ticks": 1,
+      "phrases": [
+        "위로 스크롤",
+        "위로 스크롤해 줘",
+        "위로 올려",
+        "스크롤 올려",
+        "scroll up",
+        "위로 스크롤하기",
+        "위로 스크롤 해줘",
+        "스크롤 올려 줘"
+      ]
+    },
+    {
+      "action": "scroll",
+      "direction": "down",
+      "ticks": 3,
+      "phrases": [
+        "아래로 크게 스크롤",
+        "아래로 세 칸 스크롤",
+        "scroll down three notches"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "right",
+      "phrases": [
+        "우클릭",
+        "우클릭해 줘",
+        "오른쪽 클릭",
+        "여기 우클릭",
+        "right click",
+        "우 클릭",
+        "우클릭해줘",
+        "마우스 우클릭",
+        "우클릭하기"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "left",
+      "phrases": [
+        "좌클릭",
+        "좌클릭해 줘",
+        "왼쪽 클릭",
+        "여기 클릭",
+        "여기 눌러 줘",
+        "left click",
+        "click here",
+        "좌 클릭",
+        "좌클릭해줘",
+        "마우스 좌클릭",
+        "좌클릭하기"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "double",
+      "phrases": [
+        "더블 클릭",
+        "두 번 클릭",
+        "double click"
+      ]
+    },
+    {
+      "action": "type",
+      "phrases": [
+        "타이핑",
+        "입력",
+        "텍스트 입력",
+        "type"
+      ],
+      "source": "spoken"
+    }
+  ]
+}

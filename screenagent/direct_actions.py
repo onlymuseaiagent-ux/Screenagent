@@ -28,6 +28,7 @@ class DirectAction:
     effect: str
     expected: str
     argument: str
+    ticks: int = 1
 
     def needs_approval(self, kind):
         if self.effect != "ordinary" or RISK.search(self.target) or RISK.search(self.expected):

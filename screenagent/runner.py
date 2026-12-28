@@ -7,7 +7,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from .actions import VISUAL, local_steps, Kind, Review, Step, Takeover, plan, read_screen
 from .desktop import WindowsDesktop, input_stamp
-from .direct_actions import RISK
+from .direct_actions import DirectAction, RISK
+from .flashpath import match_command
 from .direct_input import WindowsInput
 from .guide import Mark, scene_changed
 from .transport import ProviderError
@@ -43,6 +44,8 @@ class CommandRunner(QObject):
         self._local = False
         self._before_press = None
         self._direct_snapshot = None
+        self._flash = None
+        self._flash_before = None
         self._outcome = None
         self._direct_only = False
         self._pending = False
@@ -77,6 +80,13 @@ class CommandRunner(QObject):
         try:
             self._takeover = Takeover(input_stamp())
             if not undo:
+                if self.settings.value("flashpath/enabled", True, type=bool):
+                    flash = match_command(goal, self.settings.value("flashpath/file", ""))
+                    if flash:
+                        self._start_flash(flash)
+                        return
+                if self.guide.local_only:
+                    raise ProviderError("등록된 FlashPath 명령을 말해 주세요. 예를 들어 “아래로 스크롤”이 있습니다.")
                 self._steps = local_steps(goal)
                 if (self._steps and any(step.kind in VISUAL for step in self._steps)
                         and self.settings.value("screen/send", False, type=bool)
@@ -88,13 +98,17 @@ class CommandRunner(QObject):
                     self.progress = " → ".join(step.label for step in self._steps)
                 elif not self.settings.value("screen/send", False, type=bool):
                     raise ProviderError("기본 명령으로 인식하지 못했습니다. 복잡한 요청은 화면 모델 연결이 필요합니다.")
-        except ProviderError as error:
+        except (ProviderError, OSError) as error:
             self._finish(str(error))
             return
         self._tick.start()
         self.changed.emit()
 
     def follow_up(self, goal: str) -> None:
+        if self._flash or self.guide.local_only:
+            self.progress = "현재 FlashPath 동작이 끝나면 다음 명령을 말해 주세요."
+            self.changed.emit()
+            return
         if len(self._goal) + len(goal) > 4000:
             self._finish("명령이 너무 길어 중지했습니다. 더 짧은 지시로 다시 시작하세요.")
             return
@@ -132,6 +146,8 @@ class CommandRunner(QObject):
         self._local = False
         self._before_press = None
         self._direct_snapshot = None
+        self._flash = None
+        self._flash_before = None
         self._outcome = None
         self._direct_only = False
         self._pending = False
@@ -183,7 +199,7 @@ class CommandRunner(QObject):
             return
         self._automatic = False
         self.desktop.paused.clear()
-        self.guide.watch_execution(True)
+        self.guide.watch_execution(not self._flash)
         self.phase = Phase.WORKING
         self.progress = "화면을 다시 확인했습니다. 이어서 진행합니다."
         self.changed.emit()
@@ -218,7 +234,7 @@ class CommandRunner(QObject):
         if step.direct:
             # Give the approve button and mouse button release time to settle.
             self._ready_at = monotonic() + 0.25
-        self.guide.watch_execution(True)
+        self.guide.watch_execution(not self._flash)
         self.phase = Phase.WORKING
         self.changed.emit()
 
@@ -247,11 +263,18 @@ class CommandRunner(QObject):
                 return
             if self._pending:
                 frame = self._snapshot()
+                if self._flash_before is not None:
+                    if frame.jpeg(640) == self._flash_before:
+                        summary = "입력을 보냈습니다. 화면 변화는 확인되지 않았습니다."
+                    else:
+                        summary = "입력을 보냈고 화면 변화를 확인했습니다."
+                    self.history[-1] += " · " + summary
+                    self._flash_before = None
                 if self._before_press is not None:
                     if frame.jpeg(640) == self._before_press:
                         raise ProviderError("버튼 요청 뒤 화면 변화를 확인하지 못했습니다. 자동 재시도하지 않습니다.")
                     self._before_press = None
-                if not self._plan_needed:
+                if not self._plan_needed and not self._flash:
                     self.guide.observe(frame, now, after_step=True)
                 self._pending = False
             if self._plan_needed:
@@ -264,8 +287,8 @@ class CommandRunner(QObject):
             self._finish(str(error))
 
     def _cloud(self, label, work, complete) -> None:
-        if not self.settings.value("screen/send", False, type=bool):
-            raise ProviderError("설정에서 화면 전송을 켜세요.")
+        if self.guide.local_only or not self.settings.value("screen/send", False, type=bool):
+            raise ProviderError("화면 요청을 보내려면 명령 실행 모드에서 화면 전송을 켜세요.")
         choice = self.choice()
         jpeg = self._snapshot().jpeg(1600)
         self.jobs.start(label, lambda cancel: work(choice.vision(cancel), jpeg), complete)
@@ -332,8 +355,8 @@ class CommandRunner(QObject):
                          else step for step in steps]
             return steps
 
-        if not self.settings.value("screen/send", False, type=bool):
-            raise ProviderError("설정에서 화면 전송을 켜세요.")
+        if self.guide.local_only or not self.settings.value("screen/send", False, type=bool):
+            raise ProviderError("화면 요청을 보내려면 명령 실행 모드에서 화면 전송을 켜세요.")
         choice = self.choice()
         frame = self._snapshot()
         size = frame.image.width(), frame.image.height()
@@ -418,6 +441,27 @@ class CommandRunner(QObject):
         self.jobs.start("desktop", lambda cancel: desktop.perform(step, name, cancel, approved), receive)
 
 
+    def _start_flash(self, command):
+        if not self.settings.value("screen/control", True, type=bool):
+            raise ProviderError("읽기 전용입니다. Windows 앱 조작을 먼저 허용하세요.")
+        self.guide.watch_execution(False)
+        self._flash = command
+        self._local = True
+        self._plan_needed = False
+        frame = self._snapshot()
+        native = WindowsInput(self.desktop)
+        target, focus = native.flash_target(command.kind, self._screen.name())
+        role = native.flash_role(command.kind, target)
+        expected = {"mouse_scroll": "포인터 위치에서 스크롤",
+                    "mouse_click": "포인터 위치의 컨트롤 조작",
+                    "keyboard_text": "현재 활성 입력란에 입력"}[command.kind]
+        action = DirectAction(0, 0, command.label, role, "ordinary", expected, command.argument, command.ticks)
+        self._steps = [Step(Kind(command.kind), command.label, direct=action)]
+        self._direct_snapshot = (native, frame, target, focus, monotonic())
+        self.progress = f"FlashPath · {command.label}"
+        self._tick.start()
+        self.changed.emit()
+
     def _execute_direct(self, step):
         native, original, bound, focus, captured_at = self._direct_snapshot
         operation = step.direct
@@ -426,7 +470,8 @@ class CommandRunner(QObject):
             raise ProviderError("계획을 세운 지 오래되었습니다. 화면을 확인하고 다시 요청하세요.")
         latest = self._snapshot()
         size = latest.image.width(), latest.image.height()
-        current = native.target(operation, self._screen.name(), size)
+        current = (native.target_at(bound.x, bound.y) if self._flash else
+                   native.target(operation, self._screen.name(), size))
         if bound != current or original.image.size() != latest.image.size():
             raise ProviderError("계획 시점의 대상 창, 제목 또는 화면 크기가 바뀌었습니다.")
         mark = Mark(max(0, operation.y - 45), max(0, operation.x - 45),
@@ -434,7 +479,15 @@ class CommandRunner(QObject):
         risk = operation.needs_approval(step.kind) or (
             step.kind in (Kind.MOUSE_CLICK, Kind.TYPE) and bool(RISK.search(current.title))
         )
-        if (original.patch(mark) != latest.patch(mark)
+        if self._flash:
+            # For a direct local command, the original pointer/focus and native child are the target.
+            if not self._approved and step.kind == Kind.MOUSE_CLICK:
+                cursor_target, _ = native.flash_target(step.kind, self._screen.name())
+                if bound != cursor_target:
+                    raise ProviderError("클릭하기 전에 포인터가 움직였습니다. 다시 요청하세요.")
+            if risk and original.fingerprint != latest.fingerprint:
+                raise ProviderError("승인할 화면이 바뀌었습니다. FlashPath 명령을 다시 요청하세요.")
+        elif (original.patch(mark) != latest.patch(mark)
                 or scene_changed(original.fingerprint, latest.fingerprint)
                 or (risk and original.fingerprint != latest.fingerprint)):
             raise ProviderError("조작 위치의 화면이 달라졌습니다. 결과를 확인하고 다시 요청하세요.")
@@ -456,7 +509,8 @@ class CommandRunner(QObject):
             raise ProviderError("승인한 화면 동작이 바뀌었습니다.")
         generation = self._generation
         self._approved = None
-        self.progress = f"{step.label} · {operation.target}"
+        self.progress = f"FlashPath · {operation.target}" if self._flash else f"{step.label} · {operation.target}"
+        before = latest.jpeg(640) if self._flash else None
 
         def execute(cancel):
             native.perform(step.kind, operation, current, focus, risk, cancel)
@@ -470,6 +524,15 @@ class CommandRunner(QObject):
                 return
             if stamp is not None:
                 self._takeover.last = stamp
+            if before is not None:
+                self.history.append(f"FlashPath · {operation.target}")
+                self._steps.clear()
+                self._direct_snapshot = None
+                self._flash_before = before
+                self._pending = True
+                self._ready_at = monotonic() + 0.25
+                self.changed.emit()
+                return
             self.history.append(f"{step.label} · {operation.target} (화면 확인 대기)")
             self._outcome = {"action": step.kind.value, "target": operation.target,
                              "expected": operation.expected, "input": operation.argument}

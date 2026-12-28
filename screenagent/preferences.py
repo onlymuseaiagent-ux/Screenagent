@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from .jobs import Jobs
+from .flashpath import load_commands
 from .login import SERVICES
 from .local_voice import LOCAL, LocalVoice, default_voice
 from .account_page import LoginPage
@@ -249,6 +250,26 @@ class PreferencesDialog(QDialog):
         form.addRow(summary)
         self.screen_tab = screen_tab
         self.tabs.addTab(screen_tab, "화면과 전송")
+        flash_tab = QWidget()
+        flash_form = QFormLayout(flash_tab)
+        self.flash = self._option("flashpath/enabled", "FlashPath 사용", True)
+        flash_form.addRow(self.flash)
+        self.flash_file = QLineEdit(settings.value("flashpath/file", ""))
+        self.flash_file.setPlaceholderText("기본 명령만 사용")
+        file_controls = QHBoxLayout()
+        file_controls.addWidget(self.flash_file, 1)
+        browse = QPushButton("선택")
+        browse.clicked.connect(self._choose_flash)
+        file_controls.addWidget(browse)
+        clear = QPushButton("기본값")
+        clear.clicked.connect(self.flash_file.clear)
+        file_controls.addWidget(clear)
+        flash_form.addRow("추가 명령 JSON", file_controls)
+        flash_note = QLabel("스크롤과 클릭은 현재 포인터, 타이핑은 활성 입력란을 대상으로 합니다. "
+                            "FlashPath · 로컬 모드에서는 등록되지 않은 명령도 외부로 보내지 않습니다.")
+        flash_note.setWordWrap(True)
+        flash_form.addRow(flash_note)
+        self.tabs.addTab(flash_tab, "FlashPath")
         self.error = QLabel()
         self.error.setObjectName("warning")
         self.error.setWordWrap(True)
@@ -263,6 +284,11 @@ class PreferencesDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.finished.connect(lambda _: self.jobs.close())
+
+    def _choose_flash(self):
+        path, _ = QFileDialog.getOpenFileName(self, "FlashPath 추가 명령", "", "JSON (*.json)")
+        if path:
+            self.flash_file.setText(path)
 
     def _choose(self, key, mask, button):
         path, _ = QFileDialog.getOpenFileName(self, "이미 설치한 whisper.cpp 파일 선택", "", f"파일 ({mask})")
@@ -358,6 +384,9 @@ class PreferencesDialog(QDialog):
             return
         screen, speech = self.screen_provider.currentData(), self.provider.currentData()
         try:
+            flash_file = self.flash_file.text().strip()
+            if self.flash.isChecked():
+                load_commands(flash_file)
             keys = {provider: page.key() for provider, page in self.accounts.items()}
             for name, page in self.accounts.items():
                 for model in [page.model.currentText().strip(), page.audio.text().strip() if page.audio else ""]:
@@ -401,6 +430,8 @@ class PreferencesDialog(QDialog):
             self.settings.setValue(name + "/tested", [page.pid, page.model_id()]
                                    if match and page.pid in page.connected else [])
         self.settings.setValue("screen/backup", self.backup.currentData())
+        self.settings.setValue("flashpath/file", flash_file)
+        self.settings.setValue("flashpath/enabled", self.flash.isChecked())
         for name, page in self.accounts.items():
             self.settings.setValue(f"{name}/model", page.model.currentText().strip())
             page.new_key.clear()

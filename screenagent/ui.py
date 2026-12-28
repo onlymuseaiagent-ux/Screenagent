@@ -278,6 +278,7 @@ class ControlBar(QWidget):
         self.intent.setAccessibleName("에이전트 동작")
         self.intent.addItem("위치 안내", "guide")
         self.intent.addItem("명령 실행", "execute")
+        self.intent.addItem("FlashPath · 로컬", "flash")
         self.intent.addItem("승인 연습", "practice")
         self.intent.currentIndexChanged.connect(self._change_intent)
         guide_row.addWidget(self.intent)
@@ -409,11 +410,17 @@ class ControlBar(QWidget):
             raise ProviderError("설정에서 화면 모델에 시험 이미지를 보내고 저장하세요.")
         return choice
 
+    def _speech_name(self):
+        name = self.settings.value("voice/provider", default_voice())
+        if self.session.mode == Mode.AGENT and self.intent.currentData() == "flash" and name not in LOCAL:
+            return default_voice()
+        return name
+
     def _local_voice(self):
-        return self.settings.value("voice/provider", default_voice()) in LOCAL
+        return self._speech_name() in LOCAL
 
     def _speech_model(self) -> ModelChoice | LoginChoice | LocalVoice:
-        name = self.settings.value("voice/provider", default_voice())
+        name = self._speech_name()
         if name in LOCAL:
             return LocalVoice(name, self.settings.value("voice/binary", ""), self.settings.value("voice/model", ""))
         if name == "vertex":
@@ -624,7 +631,7 @@ class ControlBar(QWidget):
         self.runner.history.clear()
         self.session.stop()
         self._cancel_capture()
-        if self.intent.currentData() == "practice":
+        if self.intent.currentData() in ("practice", "flash") or self.guide.local_only:
             self._stop()
         elif self.guide.active:
             self.guide.pause()
@@ -670,8 +677,9 @@ class ControlBar(QWidget):
             self.runner.progress = "승인 대기 중입니다. 화면에서 승인하거나 거절하세요."
             self._render()
             return
-        if (self.intent.currentData() == "execute" and not (
-                self.guide.active and not self.runner.busy and asks_for_position(goal))):
+        if (self.intent.currentData() == "flash" or
+                (self.intent.currentData() == "execute" and not (
+                    self.guide.active and not self.runner.busy and asks_for_position(goal)))):
             if not self.guide.active and not control:
                 self._toggle_screen()
                 if not self.guide.active:
@@ -768,8 +776,14 @@ class ControlBar(QWidget):
         else:
             self.session.select(Mode.AGENT)
             try:
-                self.guide.start()
-                self.session.feedback = "선택한 모니터를 관찰 중입니다."
+                if self.intent.currentData() == "flash":
+                    if not self.settings.value("flashpath/enabled", True, type=bool):
+                        raise ProviderError("설정에서 FlashPath를 먼저 켜세요.")
+                    self.guide.start(local_only=True)
+                    self.session.feedback = "FlashPath가 준비됐습니다. 화면과 음성은 PC에서 처리합니다."
+                else:
+                    self.guide.start()
+                    self.session.feedback = "선택한 모니터를 관찰 중입니다."
                 self._start_listener()
             except RuntimeError as error:
                 self.session.feedback = str(error)
@@ -904,7 +918,7 @@ class ControlBar(QWidget):
         mic = "마이크 발화 대기" if self._listening else "마이크 녹음 중" if self.mic.active else "마이크 꺼짐"
         labels = {**NAMES, **SERVICES, **LOCAL}
         screen_service = labels.get(self._temporary_provider or self.settings.value("screen/provider", "gemini"), "")
-        speech_service = labels.get(self.settings.value("voice/provider", default_voice()), "")
+        speech_service = labels.get(self._speech_name(), "")
         sends = []
         if self.jobs.in_flight("audio") and not self._local_voice():
             sends.append(f"{speech_service} 음성" if self.jobs.active("audio") else "이전 음성")
@@ -915,7 +929,7 @@ class ControlBar(QWidget):
         screen_status = "화면 관찰 중" if self.guide.capturing else (
             "화면 관찰 대기" if self.guide.active else "화면 수집 꺼짐"
         )
-        if self.guide.active and self.settings.value("screen/send", False, type=bool):
+        if self.guide.active and not self.guide.local_only and self.settings.value("screen/send", False, type=bool):
             screen_status += f" ({screen_service})"
         if agent and not self.settings.value("screen/control", True, type=bool):
             screen_status += " · 읽기 전용"
@@ -928,7 +942,8 @@ class ControlBar(QWidget):
         self.voice_goal_button.setText("음성 요청 종료" if self._voice_goal else "음성으로 요청")
         self.voice_goal_button.setEnabled(self.guide.active and self.session.phase == Phase.IDLE
                                          and not self.jobs.active("audio"))
-        execute = self.intent.currentData() == "execute"
+        flash = self.intent.currentData() == "flash"
+        execute = flash or self.intent.currentData() == "execute"
         practice = self.intent.currentData() == "practice"
         self.voice_panel.setVisible(agent and not practice)
         self.level.setVisible(self._listening)
@@ -946,12 +961,14 @@ class ControlBar(QWidget):
         elif self._listening:
             wake = self.settings.value("screen/wake", "").strip()
             self.example.setText(("호출어 · " + wake if wake else "그대로 말씀하세요") + "   /   “하지 마”로 중단")
+        elif flash:
+            self.example.setText("“아래로 스크롤”   ·   “우클릭”   ·   “타이핑 안녕하세요”")
         elif not execute:
             self.example.setText("“저장 버튼이 어디 있어?”")
         else:
             self.example.setText("“메모장 열어 줘”   ·   “아래로 스크롤”")
         if not self.guide.active and agent and not practice:
-            env = screen_service if self.settings.value("screen/send", False, type=bool) else "로컬"
+            env = screen_service if not flash and self.settings.value("screen/send", False, type=bool) else "로컬"
             if not sends:
                 self.privacy.setText(f"시작 시  {speech_service or '예시'} 음성 · 화면 {env} 관찰  /  마이크 꺼짐 · 외부 전송 없음")
         self.screen_button.setVisible(not practice)
@@ -960,6 +977,9 @@ class ControlBar(QWidget):
         self.command.setVisible(not practice)
         if practice:
             self.run_button.setText("검토 요청")
+        elif flash:
+            self.run_button.setText("로컬 실행")
+            self.command.setPlaceholderText("예: 아래로 스크롤")
         elif execute:
             self.run_button.setText("추가 지시" if self.runner.busy else
                                     "명령 실행" if self.guide.active else "관찰 후 실행")

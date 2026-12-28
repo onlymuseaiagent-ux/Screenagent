@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "action": "scroll",
+      "direction": "down",
+      "ticks": 2,
+      "phrases": [
+        "아래 두 칸 이동",
+        "scroll a little further"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "right",
+      "phrases": [
+        "포인터 메뉴 열어 줘"
+      ]
+    },
+    {
+      "action": "type",
+      "source": "spoken",
+      "phrases": [
+        "문장 그대로 넣어 줘"
+      ]
+    },
+    {
+      "action": "type",
+      "text": "확인했습니다. 감사합니다.",
+      "phrases": [
+        "확인 답장 문구 입력"
+      ]
+    }
+  ]
+}

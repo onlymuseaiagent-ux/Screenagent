@@ -38,6 +38,7 @@ class LiveGuide(QObject):
         self._patch = b""
         self._watch_execution = False
         self.continuous = True
+        self.local_only = False
         self._goal_busy = False
         self._paused = False
         self.context = ""
@@ -53,15 +54,16 @@ class LiveGuide(QObject):
             not self.overlay.isVisible() or self.overlay.excluded
         )
 
-    def start(self) -> None:
+    def start(self, *, local_only=False) -> None:
         name = self.settings.value("screen/display", "")
         selected = (next((screen for screen in self.app.screens() if screen.name() == name), None)
                     if name else self.app.primaryScreen())
         if selected is None:
             raise RuntimeError("선택한 모니터를 찾을 수 없습니다. 설정에서 다시 선택하세요.")
-        if self.settings.value("screen/send", False, type=bool):
+        if not local_only and self.settings.value("screen/send", False, type=bool):
             self.choice()
-        self.continuous = self.settings.value("screen/continuous", True, type=bool)
+        self.local_only = local_only
+        self.continuous = not local_only and self.settings.value("screen/continuous", True, type=bool)
         self._geometry = capture(selected).geometry if self.continuous else selected.geometry().getRect()
         self.screen = selected
         self._rate = ObservationRate()
@@ -79,6 +81,7 @@ class LiveGuide(QObject):
         self.clear_annotation()
         self.screen = None
         self._geometry = None
+        self.local_only = False
         self._goal_busy = self._paused = self._watch_execution = False
         self.context = self.error = ""
         self.changed()
@@ -120,7 +123,7 @@ class LiveGuide(QObject):
 
     def ask(self, goal: str, complete: Callable[[Guidance | None, str], bool]) -> None:
         self.clear_annotation()
-        if not self.active or self._paused or not self.settings.value("screen/send", False, type=bool):
+        if not self.active or self._paused or self.local_only or not self.settings.value("screen/send", False, type=bool):
             complete(None, "화면 관찰을 시작하고 설정에서 화면 전송을 켜세요.")
             return
         if self.jobs.active("guide"):
@@ -212,7 +215,7 @@ class LiveGuide(QObject):
 
     def observe(self, frame, now: float, after_step=False) -> None:
         # Never enqueue a backlog, including after the user cancelled a slow request.
-        if (not self.continuous or not self.capturing
+        if (self.local_only or not self.continuous or not self.capturing
                 or not self.settings.value("screen/send", False, type=bool)
                 or self.jobs.in_flight("screen", "guide", "plan", "reading")
                 or self.jobs.active("screen") or now < self._rate.retry_after):

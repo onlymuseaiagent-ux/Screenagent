@@ -41,6 +41,7 @@ class Target:
     window: int
     process: int
     title: str
+    child: int
 
 
 _BLOCKED = {
@@ -58,6 +59,8 @@ class WindowsInput:
         self.kernel = kernel = C.WinDLL("kernel32", use_last_error=True)
         api.WindowFromPoint.argtypes = [W.POINT]
         api.WindowFromPoint.restype = W.HWND
+        api.GetCursorPos.argtypes = [C.POINTER(W.POINT)]
+        api.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
         api.GetAncestor.argtypes = [W.HWND, W.UINT]
         api.GetAncestor.restype = W.HWND
         api.SetForegroundWindow.argtypes = [W.HWND]
@@ -103,10 +106,6 @@ class WindowsInput:
         finally:
             self.kernel.CloseHandle(handle)
 
-    def _window_at(self, x, y):
-        hwnd = self.api.WindowFromPoint(W.POINT(x, y))
-        return self.api.GetAncestor(hwnd, 2) if hwnd else None
-
     def target(self, action, display, size):
         rect = self._monitor(display)
         width, height = rect.right - rect.left, rect.bottom - rect.top
@@ -114,7 +113,11 @@ class WindowsInput:
             raise ProviderError("캡처 크기와 Windows 화면 크기가 다릅니다. 위치 안내를 사용하세요.")
         x = rect.left + action.x * width // 1000
         y = rect.top + action.y * height // 1000
-        window = self._window_at(x, y)
+        return self.target_at(x, y)
+
+    def target_at(self, x, y):
+        child = self.api.WindowFromPoint(W.POINT(x, y))
+        window = self.api.GetAncestor(child, 2) if child else None
         if not window:
             raise ProviderError("해당 위치에서 조작할 창을 찾지 못했습니다.")
         pid, title = self.desktop._pid(window), self.desktop.title(window)
@@ -122,7 +125,39 @@ class WindowsInput:
                 or self.desktop._class(window).casefold() in ("shell_traywnd", "shell_secondarytraywnd")
                 or self._process_name(pid) in _BLOCKED):
             raise ProviderError("이 창에는 직접 마우스·키보드 입력을 보낼 수 없습니다.")
-        return Target(x, y, window, pid, title)
+        return Target(x, y, window, pid, title, child)
+
+    def flash_target(self, kind, display):
+        focus = self.focus()
+        point = W.POINT()
+        if kind == "keyboard_text":
+            bounds = W.RECT()
+            if not focus or not focus[1] or not self.api.GetWindowRect(focus[1], C.byref(bounds)):
+                raise ProviderError("입력란에 커서를 둔 채 타이핑을 요청하세요.")
+            point.x, point.y = (bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2
+        elif not self.api.GetCursorPos(C.byref(point)):
+            raise ProviderError("마우스 포인터 위치를 확인할 수 없습니다.")
+        screen = self._monitor(display)
+        if not (screen.left <= point.x < screen.right and screen.top <= point.y < screen.bottom):
+            raise ProviderError("FlashPath 조작 지점이 관찰 중인 모니터 밖에 있습니다.")
+        target = self.target_at(point.x, point.y)
+        if kind == "keyboard_text" and (focus[0] != target.window or focus[1] != target.child):
+            raise ProviderError("현재 활성 입력 위치를 확인할 수 없습니다.")
+        return target, focus
+
+    def flash_role(self, kind, target):
+        field = target.child
+        name = self.desktop._class(field)
+        if name == "edit" or name.startswith("richedit"):
+            style = self.api.GetWindowLongW(field, -16)
+            if style & 0x20 or self.desktop._editor._send(field, 0x00D2) != 0:
+                raise ProviderError("암호 입력란에서는 FlashPath를 사용할 수 없습니다.")
+            if kind == "keyboard_text" and style & 0x800:
+                raise ProviderError("읽기 전용 입력란에는 타이핑할 수 없습니다.")
+            return "field"
+        if name in ("systabcontrol32", "scrollbar"):
+            return "tab" if name == "systabcontrol32" else "scrollbar"
+        return "other"
 
     def focus(self):
         info = _GuiThreadInfo(cbSize=C.sizeof(_GuiThreadInfo))
@@ -153,9 +188,7 @@ class WindowsInput:
                 for i in range(0, len(values), 2) for flags in (4, 6)]
 
     def perform(self, kind, action, target, focus, approved, cancel):
-        if (self._window_at(target.x, target.y) != target.window
-                or self.desktop._pid(target.window) != target.process
-                or self.desktop.title(target.window) != target.title):
+        if self.target_at(target.x, target.y) != target:
             raise ProviderError("마우스·키보드 입력 직전에 대상 창이 바뀌었습니다.")
         if any(self.api.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4, 0x10, 0x11, 0x12, 0x5B, 0x5C)):
             raise ProviderError("입력 장치를 조작 중이어서 직접 입력을 멈췄습니다.")
@@ -164,10 +197,10 @@ class WindowsInput:
         else:
             if not self.api.SetCursorPos(target.x, target.y):
                 raise ProviderError("대상 위치로 마우스를 이동할 수 없습니다.")
-            if self._window_at(target.x, target.y) != target.window:
+            if self.target_at(target.x, target.y) != target:
                 raise ProviderError("마우스 이동 후 대상 위치가 바뀌었습니다.")
             if kind == "mouse_scroll":
-                events = [(0x0800, 120 if action.argument == "up" else -120)]
+                events = [(0x0800, (120 if action.argument == "up" else -120) * action.ticks)]
             else:
                 flags = (0x08, 0x10) if action.argument == "right" else (0x02, 0x04)
                 events = [(flag, 0) for flag in flags] * (2 if action.argument == "double" else 1)

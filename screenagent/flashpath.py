@@ -46,9 +46,12 @@ def _rows(path: Path):
 def load_commands(extension=""):
     commands = {}
     rows = _rows(DEFAULT)
+    bundled_count = len(rows)
     if extension:
         rows += _rows(Path(extension))
-    for row in rows:
+    bundled = {}
+    extension_phrases = set()
+    for index, row in enumerate(rows):
         if not isinstance(row, dict):
             raise ProviderError("FlashPath 명령 항목을 확인하세요.")
         aliases = row.get("phrases")
@@ -74,9 +77,17 @@ def load_commands(extension=""):
             if not _one_line(alias, 60):
                 raise ProviderError("FlashPath 명령 표현은 60자 이내의 한 줄이어야 합니다.")
             phrase = _normalized(alias)
+            if index >= bundled_count:
+                if phrase in extension_phrases:
+                    raise ProviderError(f"추가 JSON에 중복된 FlashPath 표현입니다 · {alias}")
+                extension_phrases.add(phrase)
+                if phrase in bundled and bundled[phrase] == command:
+                    continue
             if not phrase or phrase in commands:
                 raise ProviderError(f"이미 있거나 비어 있는 FlashPath 명령 표현입니다 · {alias}")
             commands[phrase] = command
+            if index < bundled_count:
+                bundled[phrase] = command
     return commands
 
 

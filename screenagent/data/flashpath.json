@@ -93,6 +93,90 @@
         "type"
       ],
       "source": "spoken"
+    },
+    {
+      "action": "scroll",
+      "direction": "down",
+      "ticks": 2,
+      "phrases": [
+        "다시 한 번 아래로 스크롤",
+        "아래로 두 칸 더 스크롤"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "left",
+      "phrases": [
+        "여기 좌클릭 해줘",
+        "이 위치를 좌클릭해 줘"
+      ]
+    },
+    {
+      "action": "type",
+      "text": "감사합니다.",
+      "phrases": [
+        "감사 표현 입력"
+      ]
+    },
+    {
+      "action": "type",
+      "source": "spoken",
+      "phrases": [
+        "문장 그대로 입력해 줘",
+        "받아 적어 줘",
+        "입력할 문장"
+      ]
+    },
+    {
+      "action": "scroll",
+      "direction": "up",
+      "ticks": 2,
+      "phrases": [
+        "위로 두 칸 더 스크롤",
+        "위로 두 칸"
+      ]
+    },
+    {
+      "action": "scroll",
+      "direction": "down",
+      "ticks": 1,
+      "phrases": [
+        "아래로 한 칸만 내려 줘",
+        "조금만 아래로 스크롤"
+      ]
+    },
+    {
+      "action": "scroll",
+      "direction": "up",
+      "ticks": 1,
+      "phrases": [
+        "위로 한 칸만 올려 줘",
+        "조금만 위로 스크롤"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "right",
+      "phrases": [
+        "이 위치를 우클릭해 줘",
+        "포인터 메뉴 열어 줘"
+      ]
+    },
+    {
+      "action": "click",
+      "button": "double",
+      "phrases": [
+        "여기를 두 번 눌러 줘",
+        "이 위치를 더블클릭해 줘"
+      ]
+    },
+    {
+      "action": "type",
+      "text": "확인했습니다. 감사합니다.",
+      "phrases": [
+        "확인 인사 입력",
+        "확인 인사 문구 넣어 줘"
+      ]
     }
   ]
 }
